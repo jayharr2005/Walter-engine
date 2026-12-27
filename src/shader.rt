@@ -52,6 +52,15 @@ fn letters(text: &str) -> Vec<u32> {
 impl Program {
     /// `lists` are what the program shares with us, true for those that it only reads.
     /// The board is 64 reals that a group's workers can all see.
+    /// Where a word is in a memory that holds `ring` words, a power of two, and then starts over. 0 is one that never does.
+    fn around(&mut self, word: u32, ring: u32) -> u32 {
+        if ring == 0 {
+            return word;
+        }
+        let last = self.n(ring - 1);
+        self.both(word, last)
+    }
+
     pub fn new(lists: &[(Form, bool)]) -> Program {
         Program::with_board(lists, 64)
     }
@@ -484,7 +493,7 @@ pub fn multiply(words: u32, columns: u32, rows: u32) -> Vec<u32> {
 /// Lists: 0 the heads, 1 the scales, 2 the turns, 3 how many words came before, 4 the answer.
 /// A pair's two numbers are beside each other, or half a head apart if `is_apart`.
 /// If they are to be kept, the answer goes to its word's place, and 5 the values go along into 6.
-pub fn heads(heads: u32, size: u32, extra: f32, is_near: bool, is_kept: bool, is_apart: bool) -> Vec<u32> {
+pub fn heads(heads: u32, size: u32, extra: f32, is_near: bool, is_kept: bool, is_apart: bool, ring: u32) -> Vec<u32> {
     let mut p = Program::new(&[(Real, true), (Real, true), (Real, true), (Whole, true), (Real, false), (Real, true), (Real, false)]);
     let one = p.n(1);
     let head = p.spot_of_head(size);
@@ -518,7 +527,10 @@ pub fn heads(heads: u32, size: u32, extra: f32, is_near: bool, is_kept: bool, is
         b = p.radd(as_, bc);
     }
     if is_kept {
-        let at = p.spot(before, heads * size, start);
+        let kept = p.around(here, ring);
+        let keeper = p.rest(p.group, heads_each);
+        let row = p.spot(kept, heads, keeper);
+        let at = p.spot(row, size, place);
         let at_next = p.add(at, apart);
         p.write(4, at, a);
         p.write(4, at_next, b);
@@ -536,7 +548,8 @@ pub fn heads(heads: u32, size: u32, extra: f32, is_near: bool, is_kept: bool, is
 /// A group works for all the heads that share a keeper, so that the keeper's long memory is read once for them all.
 /// If `block` isn't 0, that many words all see each other, later ones too, and there are no gates.
 /// Lists: 0 the heads that ask, 1 keys, 2 values, 3 gates, 4 how many words came before, 5 the answer, 6 its sums by 32.
-pub fn recall(heads: u32, keepers: u32, size: u32, window: u32, block: u32) -> Vec<u32> {
+/// If `ring` isn't 0, the memory holds that many words and starts over when it is full.
+pub fn recall(heads: u32, keepers: u32, size: u32, window: u32, block: u32, ring: u32) -> Vec<u32> {
     let sharing = heads / keepers;
     let lists = [(Real4, true), (Real4, true), (Real, true), (Real, true), (Whole, true), (Whole, false), (Real, false)];
     let mut p = Program::with_board(&lists, sharing * 64);
@@ -581,7 +594,8 @@ pub fn recall(heads: u32, keepers: u32, size: u32, window: u32, block: u32) -> V
     let is_after = p.if_below(earlier, end);
     let up_to = p.add(earlier, one);
     let is_within = p.if_below(first, up_to);
-    let key = p.spot(earlier, keepers, keeper);
+    let kept = p.around(earlier, ring);
+    let key = p.spot(kept, keepers, keeper);
     let fours = p.n(size / 4);
     let four = p.repeat(zero, fours);
     let at = p.spot(key, size / 4, four.at);
@@ -615,7 +629,8 @@ pub fn recall(heads: u32, keepers: u32, size: u32, window: u32, block: u32) -> V
     let all = p.n(64);
     let each = p.repeat(zero, all);
     let earlier = p.add(batch_start, each.at);
-    let value = p.spot(earlier, keepers, keeper);
+    let kept = p.around(earlier, ring);
+    let value = p.spot(kept, keepers, keeper);
     let at = p.spot(value, size, place);
     let at_next = p.add(at, two);
     let pair = [p.read(2, at), p.read(2, at_next)];

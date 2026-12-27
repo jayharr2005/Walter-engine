@@ -1,0 +1,427 @@
+//! Stays running and answers requests in the common "chat completions" form, one at a time.
+use crate::chat::{self, Answer, Piece, Signs, Talk};
+use crate::chip::{self, Thinker};
+use crate::guess::agreed;
+use crate::json::{Json, quote};
+use crate::talk::{self, Dice, Way};
+use crate::words::Words;
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// What the doors and the thinker share.
+pub struct Desk {
+    pub words: Words,
+    pub signs: Signs,
+    pub effort: String,
+    pub room: usize,
+    /// What callers have to show, if anything.
+    pub key: Option<String>,
+    jobs: Mutex<VecDeque<Job>>,
+    bell: Condvar,
+    guests: AtomicUsize,
+}
+
+/// What is ready to be sent to a caller.
+struct Line { ready: Mutex<(Vec<u8>, bool)>, is_gone: AtomicBool }
+
+struct Job {
+    talk: Talk,
+    most: usize,
+    heat: Option<f32>,
+    share: Option<f32>,
+    top: Option<usize>,
+    seed: Option<u64>,
+    streams: bool,
+    wants_count: bool,
+    model: String,
+    line: Arc<Line>,
+}
+
+const MOST_GUESTS: usize = 64;
+const MOST_HEAD: usize = 1 << 16;
+const MOST_BODY: usize = 1 << 24;
+/// Callers may hang up on a server that says nothing for a while, and reading a long talk takes longer than that.
+const QUIET: Duration = Duration::from_secs(10);
+
+impl Desk {
+    pub fn new(words: Words, signs: Signs, effort: &str, room: usize, key: Option<String>) -> Desk {
+        Desk { words, signs, effort: effort.to_string(), room, key, jobs: Mutex::new(VecDeque::new()), bell: Condvar::new(), guests: AtomicUsize::new(0) }
+    }
+}
+
+impl Line {
+    fn send(&self, text: &str) {
+        self.ready.lock().unwrap().0.extend_from_slice(text.as_bytes());
+    }
+
+    fn close(&self) {
+        self.ready.lock().unwrap().1 = true;
+    }
+
+    fn is_open(&self) -> bool { !self.is_gone.load(Ordering::Relaxed) }
+}
+
+/// Lets callers in, each on a thread of its own.
+pub fn open_door(listener: TcpListener, desk: Arc<Desk>) {
+    std::thread::spawn_endless(move || loop {
+        let Ok((stream, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        if desk.guests.fetch_add(1, Ordering::Relaxed) >= MOST_GUESTS {
+            desk.guests.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+        let desk = desk.clone();
+        std::thread::spawn_detached(move || {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_nodelay(true);
+            if let Err((status, code, problem)) = welcome(&mut stream, &desk) {
+                let body = format!("{{\"error\": {{\"message\": {}, \"type\": \"invalid_request_error\", \"code\": {}}}}}", quote(problem.as_str()), quote(code));
+                let _ = reply(&mut stream, status, body.as_str());
+            }
+            desk.guests.fetch_sub(1, Ordering::Relaxed);
+        });
+    });
+}
+
+fn reply(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+    stream.write_all(format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, body.len(), body).as_bytes())
+}
+
+type Refusal = (&'static str, &'static str, String);
+
+fn bad(problem: &str) -> Refusal { ("400 Bad Request", "invalid_request", problem.to_string()) }
+
+/// Compares all of it, so that how long it takes doesn't tell how much was right.
+fn is_same(a: &[u8], b: &[u8]) -> bool {
+    let mut apart = a.len() ^ b.len();
+    for i in 0..a.len().min(b.len()) {
+        apart |= (a[i] ^ b[i]) as usize;
+    }
+    apart == 0
+}
+
+fn welcome(stream: &mut TcpStream, desk: &Desk) -> Result<(), Refusal> {
+    let mut bytes = Vec::new();
+    let mut room = vec![0u8; 1 << 16];
+    let end = loop {
+        if let Some(at) = bytes.windows(4).position(|four| four == b"\r\n\r\n") {
+            break at;
+        }
+        if bytes.len() > MOST_HEAD {
+            return Err(bad("the headers are too long"));
+        }
+        match stream.read(&mut room) {
+            Ok(count) if count > 0 => bytes.extend_from_slice(&room[..count]),
+            _ => return Err(bad("the request ends too early")),
+        }
+    };
+    let mut body = bytes.split_off(end + 4);
+    let head = String::from_utf8_lossy(&bytes).into_owned();
+    let mut lines = head.as_str().split("\r\n");
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let (method, path) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+    let path = path.split_once('?').map(|(path, _)| path).unwrap_or(path);
+    let (mut length, mut shown, mut is_json) = (None, "", false);
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("authorization") {
+            shown = value.strip_prefix("Bearer ").unwrap_or("");
+        } else if name.eq_ignore_ascii_case("content-type") {
+            is_json = value.starts_with("application/json");
+        } else if name.eq_ignore_ascii_case("expect") {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+    }
+    if method == "GET" && path == "/health" {
+        let _ = reply(stream, "200 OK", "{\"status\": \"ok\"}");
+        return Ok(());
+    }
+    if let Some(key) = &desk.key {
+        if !is_same(key.as_bytes(), shown.as_bytes()) {
+            return Err(("401 Unauthorized", "invalid_api_key", "that isn't the key".to_string()));
+        }
+    }
+    if method == "GET" && path == "/v1/models" {
+        let _ = reply(stream, "200 OK", "{\"object\": \"list\", \"data\": [{\"id\": \"glimmer\", \"object\": \"model\", \"created\": 0, \"owned_by\": \"walter.rt\"}]}");
+        return Ok(());
+    }
+    if path != "/v1/chat/completions" {
+        return Err(("404 Not Found", "not_found", "there is nothing here".to_string()));
+    }
+    if method != "POST" {
+        return Err(("405 Method Not Allowed", "method_not_allowed", "send a POST".to_string()));
+    }
+    // A web page can't send this type without asking first, so it can't use the model behind its reader's back.
+    if !is_json {
+        return Err(("415 Unsupported Media Type", "invalid_request", "send application/json".to_string()));
+    }
+    let length = length.ok_or(("411 Length Required", "invalid_request", "say how long the request is".to_string()))?;
+    if length > MOST_BODY {
+        return Err(("413 Payload Too Large", "invalid_request", "the request is too long".to_string()));
+    }
+    while body.len() < length {
+        match stream.read(&mut room) {
+            Ok(count) if count > 0 => body.extend_from_slice(&room[..count]),
+            _ => return Err(bad("the request ends too early")),
+        }
+    }
+    body.truncate(length);
+    let body = String::from_utf8(body).map_err(|_| bad("the request has broken letters"))?;
+    let request = Json::read(body.as_str()).map_err(|problem| bad(problem.as_str()))?;
+    let talk = chat::read(&request, &desk.words, &desk.signs, desk.effort.as_str()).map_err(|problem| bad(problem.as_str()))?;
+    let left = desk.room.saturating_sub(talk.text.len() + chip::MOST);
+    if left < 16 {
+        let problem = format!("This model's maximum context length is {} tokens. However, your messages resulted in {} tokens.", desk.room, talk.text.len());
+        return Err(("400 Bad Request", "context_length_exceeded", problem));
+    }
+    let most = request.number_of("max_completion_tokens").or(request.number_of("max_tokens"));
+    let streams = request.is_true("stream");
+    let line = Arc::new(Line { ready: Mutex::new((Vec::new(), false)), is_gone: AtomicBool::new(false) });
+    let job = Job {
+        talk,
+        most: most.map(|most| most as usize).unwrap_or(left).clamp(1, left),
+        heat: request.number_of("temperature").map(|heat| heat as f32),
+        share: request.number_of("top_p").map(|share| share as f32),
+        top: request.number_of("top_k").map(|top| top as usize),
+        seed: request.number_of("seed").map(|seed| seed as u64),
+        streams,
+        wants_count: request.get("stream_options").map(|options| options.is_true("include_usage")).unwrap_or(false),
+        model: match request.text_of("model") { "" => "glimmer".to_string(), model => model.to_string() },
+        line: line.clone(),
+    };
+    {
+        let mut jobs = desk.jobs.lock().unwrap();
+        if jobs.len() >= MOST_GUESTS / 2 {
+            return Err(("503 Service Unavailable", "overloaded", "too many are waiting".to_string()));
+        }
+        jobs.push_back(job);
+    }
+    desk.bell.notify_one();
+    pass_on(stream, &line, streams);
+    Ok(())
+}
+
+/// Sends the answer on as it is made, and a sign of life while there is nothing to send.
+fn pass_on(stream: &mut TcpStream, line: &Line, streams: bool) {
+    let kind = if streams { "text/event-stream" } else { "application/json" };
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", kind);
+    let mut is_well = stream.write_all(head.as_bytes()).is_ok();
+    let mut last = Instant::now();
+    while is_well {
+        let (bytes, is_over) = {
+            let mut ready = line.ready.lock().unwrap();
+            (std::mem::take(&mut ready.0), ready.1)
+        };
+        if !bytes.is_empty() {
+            is_well = stream.write_all(&bytes).is_ok();
+            last = Instant::now();
+        } else if is_over {
+            return;
+        } else if last.elapsed() >= QUIET {
+            // Both are skipped by whoever reads the answer: a comment, and a space before the JSON.
+            is_well = stream.write_all(if streams { b": still here\n\n" as &[u8] } else { b" " }).is_ok();
+            last = Instant::now();
+        } else {
+            // shortcut: looks 50 times a second, which is far more often than there is a new word
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    line.is_gone.store(true, Ordering::Relaxed);
+}
+
+/// Saved readings of the longest instructions, so that they don't have to be read again: the one used longest ago makes room.
+/// `known` is how many words of the latest talk didn't have to be read.
+struct Shelf { folder: String, used: [u64; 4], turn: u64, known: usize }
+
+/// Fewer new words than this aren't worth a file.
+const WORTH: usize = 512;
+
+impl Shelf {
+    fn path(&self, i: usize) -> String { format!("{}/{}.mind", self.folder, i) }
+
+    /// Gets the talk's instructions in mind: what is there already, a saved reading, or by reading them now.
+    fn settle(&mut self, thinker: &mut Thinker, now: &[usize], talk: &Talk, line: &Line) -> Result<bool, String> {
+        // The last word has to be thought about again, for its scores.
+        let last = talk.text.len() - 1;
+        let shared = agreed(now, &talk.text).min(last);
+        let (mut best, mut most, mut same) = (None, shared, None);
+        if shared + WORTH <= talk.fixed {
+            for i in 0..self.used.len() {
+                let saved = thinker.saved(self.path(i).as_str());
+                let fits = agreed(&saved, &talk.text).min(last);
+                if fits >= most + WORTH / 4 {
+                    (best, most) = (Some(i), fits);
+                }
+                if fits * 2 > saved.len() && fits > 0 {
+                    same = Some(i);
+                }
+            }
+        }
+        self.turn += 1;
+        match best {
+            Some(i) => {
+                thinker.bring_back(self.path(i).as_str(), &talk.text[..last])?;
+                self.used[i] = self.turn;
+            }
+            None => thinker.back_to(shared),
+        }
+        self.known = thinker.words;
+        if thinker.words + WORTH > talk.fixed {
+            return Ok(true);
+        }
+        if !talk::read(thinker, &talk.text, talk.fixed, &mut || line.is_open())? {
+            return Ok(false);
+        }
+        // An older version of the same instructions makes room first.
+        let i = same.unwrap_or_else(|| {
+            let mut oldest = 0;
+            for i in 0..self.used.len() {
+                if self.used[i] < self.used[oldest] {
+                    oldest = i;
+                }
+            }
+            oldest
+        });
+        self.used[i] = self.turn;
+        if let Err(problem) = thinker.save(self.path(i).as_str(), &talk.text[..talk.fixed]) {
+            println!("[{}]", problem);
+        }
+        Ok(true)
+    }
+}
+
+/// Answers the jobs in the order they came. Ends only when the graphics chip fails.
+pub fn work(thinker: &mut Thinker, desk: &Desk, way: &Way, folder: &str) -> Result<(), String> {
+    let mut shelf = Shelf { folder: folder.to_string(), used: [0; 4], turn: 0, known: 0 };
+    let mut now: Vec<usize> = Vec::new();
+    loop {
+        let job = {
+            let mut jobs = desk.jobs.lock().unwrap();
+            loop {
+                match jobs.pop_front() {
+                    Some(job) => break job,
+                    None => jobs = desk.bell.wait(jobs).unwrap(),
+                }
+            }
+        };
+        let done = if job.line.is_open() { answer(thinker, desk, &job, way, &mut shelf, &mut now) } else { Ok(()) };
+        if let Err(problem) = &done {
+            let text = format!("{{\"error\": {{\"message\": {}, \"type\": \"server_error\"}}}}", quote(problem.as_str()));
+            job.line.send((if job.streams { format!("data: {}\n\n", text) } else { text }).as_str());
+        }
+        job.line.close();
+        if done.is_err() {
+            // Time for the caller to hear of it.
+            std::thread::sleep(Duration::from_secs(1));
+            return done;
+        }
+    }
+}
+
+fn answer(thinker: &mut Thinker, desk: &Desk, job: &Job, way: &Way, shelf: &mut Shelf, now: &mut Vec<usize>) -> Result<(), String> {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    let (made, name) = (since.as_secs(), format!("{:x}", since.as_nanos()));
+    let start = |kind: &str| format!("{{\"id\": \"chatcmpl-{}\", \"object\": \"{}\", \"created\": {}, \"model\": {}, \"choices\": [", name, kind, made, quote(job.model.as_str()));
+    let event = |delta: &str, end: &str| job.line.send(format!("data: {}{{\"index\": 0, \"delta\": {}, \"finish_reason\": {}}}]}}\n\n", start("chat.completion.chunk"), delta, end).as_str());
+    if job.streams {
+        event("{\"role\": \"assistant\", \"content\": \"\"}", "null");
+    }
+
+    let begin = Instant::now();
+    let settled = shelf.settle(thinker, now, &job.talk, &job.line);
+    *now = job.talk.text[..thinker.words].to_vec();
+    if !settled? {
+        return Ok(());
+    }
+    let asked = job.talk.text.len();
+    let known = shelf.known;
+    let last_group = asked - 1 - (asked - 1 - thinker.words) % chip::MOST;
+    let is_read = talk::read(thinker, &job.talk.text, last_group, &mut || job.line.is_open());
+    *now = job.talk.text[..thinker.words].to_vec();
+    if !is_read? {
+        return Ok(());
+    }
+    let settle_time = begin.elapsed().as_secs_f64();
+
+    let way = Way {
+        ahead: way.ahead, level: way.level,
+        heat: job.heat.unwrap_or(way.heat), top: job.top.unwrap_or(way.top).clamp(1, 256), share: job.share.unwrap_or(way.share),
+    };
+    let mut dice = Dice(job.seed.unwrap_or(since.as_nanos() as u64));
+    let mut parts = Answer::new(&desk.words, &desk.signs, &job.talk.tools);
+    let (mut thought, mut said, mut calls, mut is_ended) = (String::new(), String::new(), Vec::new(), false);
+    let mut text = job.talk.text.clone();
+    let written = talk::write(thinker, &mut text, job.most, &way, &mut dice, &mut |word| {
+        match parts.take(word) {
+            Some(Piece::Thought(more)) => {
+                if job.streams {
+                    event(format!("{{\"reasoning_content\": {}}}", quote(more.as_str())).as_str(), "null");
+                } else {
+                    thought.push_str(more.as_str());
+                }
+            }
+            Some(Piece::Said(more)) => {
+                if job.streams {
+                    event(format!("{{\"content\": {}}}", quote(more.as_str())).as_str(), "null");
+                } else {
+                    said.push_str(more.as_str());
+                }
+            }
+            Some(Piece::Call(tool, arguments)) => {
+                let i = calls.len();
+                let call = format!("\"id\": \"call_{}_{}\", \"type\": \"function\", \"function\": {{\"name\": {}, \"arguments\": {}}}}}", name, i, quote(tool.as_str()), quote(arguments.as_str()));
+                if job.streams {
+                    event(format!("{{\"tool_calls\": [{{\"index\": {}, {}]}}", i, call).as_str(), "null");
+                }
+                calls.push(format!("{{{}", call));
+            }
+            None => {}
+        }
+        is_ended = word == desk.signs.end;
+        !is_ended && job.line.is_open()
+    });
+    *now = text;
+    now.truncate(thinker.words);
+    let tally = written?;
+    // Nothing of what was said is in here, only how fast it went.
+    println!("[{} words in mind, read the others in {:.1} s] {}", known, settle_time, tally.line());
+
+    let end = if !is_ended { "\"length\"" } else if calls.is_empty() { "\"stop\"" } else { "\"tool_calls\"" };
+    let count = format!("{{\"prompt_tokens\": {}, \"completion_tokens\": {}, \"total_tokens\": {}, \"prompt_tokens_details\": {{\"cached_tokens\": {}}}}}", asked, tally.wrote, asked + tally.wrote, known);
+    if job.streams {
+        event("{}", end);
+        if job.wants_count {
+            job.line.send(format!("data: {}], \"usage\": {}}}\n\n", start("chat.completion.chunk"), count).as_str());
+        }
+        job.line.send("data: [DONE]\n\n");
+        return Ok(());
+    }
+    let mut message = format!("{{\"role\": \"assistant\", \"content\": {}", if said.is_empty() && !calls.is_empty() { "null".to_string() } else { quote(said.as_str()) });
+    if !thought.is_empty() {
+        message.push_str(format!(", \"reasoning_content\": {}", quote(thought.as_str())).as_str());
+    }
+    if !calls.is_empty() {
+        message.push_str(", \"tool_calls\": [");
+        for (i, call) in calls.iter().enumerate() {
+            if i > 0 {
+                message.push_str(", ");
+            }
+            message.push_str(call.as_str());
+        }
+        message.push(']');
+    }
+    message.push('}');
+    job.line.send(format!("{}{{\"index\": 0, \"message\": {}, \"finish_reason\": {}}}], \"usage\": {}}}", start("chat.completion"), message, end, count).as_str());
+    Ok(())
+}

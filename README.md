@@ -50,6 +50,7 @@ This makes `~/walter.rt/walter`. Set `RATTLE_HOME` if Rattle's `rattle` folder i
 walter places                      # the graphics chips it can use
 walter info MODEL                  # what is in a model file
 walter ask MODEL HELPER INSTRUCTIONS EFFORT AHEAD LEVEL MOST QUESTION
+walter serve MODEL HELPER ADDRESS EFFORT AHEAD LEVEL ROOM FOLDER
 ```
 
 For example:
@@ -66,12 +67,26 @@ walter ask glimmer.gguf helper.gguf - low 7 0.3 400 "Why is the sky blue?"
 - `LEVEL`: stop guessing once the chance that the guesses are right falls below this.
 - `MOST`: the longest answer, in words.
 
+### As a server
+
+`walter serve` stays running and answers requests in the common "chat completions" form (`/v1/chat/completions` and `/v1/models`), so programs that can use such a server can use this one. It streams, shows the model's thinking as `reasoning_content`, and calls tools.
+
+```sh
+mkdir -m 700 saved
+walter serve glimmer.gguf helper.gguf 127.0.0.1:8080 low 7 0.3 65536 saved
+```
+
+- `ROOM`: the most words in one talk, instructions included.
+- `FOLDER`: where it keeps what it took in from the last four long instructions, about 150 MB for each 1,000 words. Treat it as private.
+- It answers one request at a time; others wait their turn.
+- Without a key it only accepts callers on the same computer. To let others in, put a long random key in a file and name the file in `WALTER_KEY_FILE`. Callers send it as a bearer token. The connection isn't encrypted, so keep it on a network you trust.
+
 ## Checks
 
 In `checks/`:
 
 - `compare.sh`: the simple version on the processor against the graphics chip. The scores should agree to about two decimals.
-- `check-words.py` and `yardstick.sh`: word splitting and next words against llama.cpp. These need `llama-server`.
+- `check-words.py`, `check-chat.py` and `yardstick.sh`: word splitting, the layout of a talk with tools, and next words against llama.cpp. These need `llama-server`.
 - `check-tables.py` and `make-test-model.py`: the file reader and one table's math.
 
 ## Speed
@@ -98,8 +113,9 @@ Other engines have their own forms of guessing ahead and of saving what was read
 
 ## Not there yet
 
-- It always picks the likeliest word; there is no sampling.
-- There is no server and no tool use.
+- `ask` always picks the likeliest word. The server varies its words as the model's makers suggest, unless a request says otherwise.
+- It reads only text, no pictures.
+- The server ignores `stop` and the penalty settings.
 
 ## License and credit
 

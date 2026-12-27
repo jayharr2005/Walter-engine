@@ -1,17 +1,22 @@
 //! walter.rt: runs an AI model, with the thinking pointed wherever we choose.
 #![dialect(Rust)]
 
+mod chat;
 mod chip;
 mod driver;
 mod glimmer;
 mod graphics;
 mod guess;
 mod helper;
+mod json;
 mod model;
 mod processor;
+mod server;
 mod shader;
+mod talk;
 mod words;
 
+use chat::Signs;
 use chip::Thinker;
 use glimmer::Glimmer;
 use graphics::Graphics;
@@ -19,6 +24,11 @@ use model::{Fact, Mapped, Model};
 use std::io::Write;
 use std::time::Instant;
 use helper::Helper;
+use json::Json;
+use server::Desk;
+use std::net::TcpListener;
+use std::sync::Arc;
+use talk::{Dice, Way};
 use words::Words;
 
 fn show(text: &[u8]) -> String {
@@ -197,69 +207,40 @@ fn words(path: &str, text: &str) -> Result<(), String> {
     println!();
     Ok(())
 }
-
-/// Puts one question to the model on the graphics chip and writes its answer as it comes.
+/// Puts a question to the model on the graphics chip and writes its answer as it comes, always with the likeliest words, so that
+/// the same question gets the same answer.
 /// `ahead` is how many words to guess at most, 0 for none: from what was written before, or by the helper if `helper_path` isn't "-".
 /// The helper drops the guesses from where the chance that they are all right falls below `level`.
 /// If `question` is "-", it stays running, and answers each line it is given with the talk so far in mind. The line /new forgets the talk.
-/// `instructions` is a file with what the model should always know, "-" for none. What it took in from it is saved beside that file.
+/// `instructions` is a file of what the model is told first, which it reads once and keeps beside the file, or "-".
 fn ask(path: &str, helper_path: &str, instructions: &str, effort: &str, ahead: usize, level: f32, most: usize, question: &str) -> Result<(), String> {
-    let effort = match effort {
-        "low" => 8,
-        "medium" => 32,
-        "high" => 256,
-        "xhigh" => 512,
-        _ => return Err("the effort is low, medium, high or xhigh".to_string()),
-    };
+    let strength = chat::strength(effort).ok_or("the effort is low, medium, high or xhigh".to_string())?;
     let model = Model::open(path)?;
     let glimmer = Glimmer::open(&model, &Mapped::open(path)?)?;
-    let helper = if helper_path == "-" { None } else {
-        Some(Helper::open(&Model::open(helper_path)?, &Mapped::open(helper_path)?, &glimmer.settings)?)
-    };
+    let helper = open_helper(helper_path, &glimmer)?;
     let words = Words::open(&model)?;
-    let (start, message, end, pause) = (words.sign("<|start|>")?, words.sign("<|message|>")?, words.sign("<|eot|>")?, words.sign("<|eom|>")?);
-    let mut text = vec![words.sign("<|begin_of_text|>")?];
+    let signs = Signs::find(&words)?;
     let told = if instructions == "-" { String::new() } else {
-        let told = std::fs::read_to_string(instructions).map_err(|_| "the instructions can't be read".to_string())?;
-        format!("{}\n\n", told.trim())
+        std::fs::read_to_string(instructions).map_err(|_| "the instructions can't be read".to_string())?.trim().to_string()
     };
-    let system = format!("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n{}Reasoning strength: {}.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".", told, effort);
-    let say = |text: &mut Vec<usize>, who: &str, what: &str| -> Result<(), String> {
-        text.push(start);
-        text.extend_from_slice(&words.read(who)?);
-        text.push(message);
-        text.extend_from_slice(&words.read(what)?);
-        text.push(end);
-        Ok(())
-    };
-    say(&mut text, "system", &system)?;
+    let mut text = vec![signs.begin];
+    chat::say(&mut text, &words, &signs, "system", chat::system(told.as_str(), &[], None, strength).as_str(), signs.end)?;
     let fixed = text.len();
     let stays = question == "-";
     let room = fixed + if stays { TALK } else { words.read(question)?.len() + most + 64 };
+    let way = Way { ahead, level, heat: 0.0, top: 1, share: 1.0 };
+    let mut thinker = start(&glimmer, helper.as_ref(), room, ahead)?;
 
-    let chips = graphics::chips()?;
-    let chip = chips.first().ok_or("there is no graphics chip".to_string())?;
-    let begin = Instant::now();
-    let mut thinker = Thinker::start(&glimmer, helper.as_ref(), Graphics::start(chip)?, room)?;
-    thinker.prepare(chip::MOST, false)?;
-    for group in 1..=ahead + 1 {
-        thinker.prepare(group, true)?;
-    }
-    println!("[ready on {} in {:.1} s]", chip.name, begin.elapsed().as_secs_f64());
-
-    let begin = Instant::now();
     if instructions != "-" {
-        let saved = format!("{}.{}.mind", instructions, effort);
-        if thinker.bring_back(&saved, &text[..fixed])? {
-            println!("[brought back {} words in {:.2} s]", fixed, begin.elapsed().as_secs_f64());
-        } else {
-            while thinker.words < fixed {
-                let end = (thinker.words + chip::MOST).min(fixed);
-                thinker.think(&text[thinker.words..end], false)?;
-            }
+        let begin = Instant::now();
+        let saved = format!("{}.{}.mind", instructions, strength);
+        thinker.bring_back(saved.as_str(), &text[..fixed])?;
+        println!("[brought back {} words in {:.2} s]", thinker.words, begin.elapsed().as_secs_f64());
+        if thinker.words < fixed {
+            talk::read(&mut thinker, &text, fixed, &mut || true)?;
             let read = begin.elapsed().as_secs_f64();
-            thinker.save(&saved, &text[..fixed])?;
-            println!("[read {} words in {:.1} s, saved them in {:.1} s]", fixed, read, begin.elapsed().as_secs_f64() - read);
+            thinker.save(saved.as_str(), &text[..fixed])?;
+            println!("[read the rest of {} words in {:.1} s, saved them in {:.1} s]", fixed, read, begin.elapsed().as_secs_f64() - read);
         }
     }
     let mut lines = std::io::stdin().lines();
@@ -275,18 +256,16 @@ fn ask(path: &str, helper_path: &str, instructions: &str, effort: &str, ahead: u
         };
         if question == "/new" {
             text.truncate(fixed);
-            thinker.words = thinker.words.min(fixed);
+            thinker.back_to(fixed);
             continue;
         }
         if question.trim().is_empty() {
             continue;
         }
         let talk = text.len();
-        say(&mut text, "user", &question)?;
-        text.push(start);
-        text.extend_from_slice(&words.read("assistant")?);
-        let asked = text.len();
-        if asked + most + chip::MOST > thinker.room {
+        chat::say(&mut text, &words, &signs, "user", question.as_str(), signs.end)?;
+        chat::give_turn(&mut text, &words, &signs)?;
+        if text.len() + most + chip::MOST > thinker.room {
             println!("[there is no room for that: /new starts a new talk]");
             if !stays {
                 return Err("the question is too long".to_string());
@@ -294,74 +273,90 @@ fn ask(path: &str, helper_path: &str, instructions: &str, effort: &str, ahead: u
             text.truncate(talk);
             continue;
         }
-        let begin = Instant::now();
-        let rest = asked - thinker.words;
-        while asked - thinker.words > chip::MOST {
-            let first = thinker.words;
-            thinker.think(&text[first..first + chip::MOST], false)?;
-        }
-        let first = thinker.words;
-        let scores = thinker.think(&text[first..], true)?;
-        text.push(guess::best(&scores[scores.len() - words.count()..], 1)[0]);
-        let read_time = begin.elapsed().as_secs_f64();
-        println!("[the first word came after {:.2} s]", read_time);
-
-        let begin = Instant::now();
-        let (mut shown, mut turns, mut guessed, mut kept, mut guess_time) = (asked, 0, 0, 0, 0.0);
         let mut out = std::io::stdout();
-        loop {
-            let mut is_over = false;
-            while shown < text.len() && !is_over {
-                let word = text[shown];
-                shown += 1;
-                is_over = word == end || shown - asked >= most;
-                let bytes = if word == pause || word == message { b"\n".to_vec() } else { words.bytes(word) };
-                out.write_all(&bytes).map_err(|_| "the answer can't be written".to_string())?;
-            }
-            out.flush().map_err(|_| "the answer can't be written".to_string())?;
-            if is_over {
-                break;
-            }
-            let mut group = vec![text[text.len() - 1]];
-            if helper.is_some() && ahead > 0 {
-                let begin = Instant::now();
-                let guess = thinker.guess(group[0], ahead, level)?;
-                group.extend_from_slice(&guess);
-                guess_time += begin.elapsed().as_secs_f64();
-            } else if ahead > 0 {
-                if let Some(from) = guess::look_back(&text, 3) {
-                    group.extend_from_slice(&text[from..(from + ahead).min(text.len())]);
-                }
-            }
-            let scores = thinker.think(&group, true)?;
-            let mut picked = Vec::new();
-            for scores in scores.chunks_exact(words.count()) {
-                picked.push(guess::best(scores, 1)[0]);
-            }
-            let good = guess::agreed(&group[1..], &picked);
-            text.extend_from_slice(&picked[..good + 1]);
-            thinker.words -= group.len() - 1 - good;
-            turns += 1;
-            guessed += group.len() - 1;
-            kept += good;
-        }
-        let took = begin.elapsed().as_secs_f64();
-        let written = shown - asked;
-        println!("\n[read {} words at {:.1}/s, wrote {} at {:.2}/s in {} passes, guessed {} kept {}, guessing took {:.1} of {:.1} s]", rest, rest as f64 / read_time, written, (written - 1) as f64 / took, turns, guessed, kept, guess_time, took);
+        let tally = talk::write(&mut thinker, &mut text, most, &way, &mut Dice(0), &mut |word| {
+            let bytes = if word == signs.pause || word == signs.message { b"\n".to_vec() } else { words.bytes(word) };
+            out.write_all(&bytes).is_ok() && out.flush().is_ok() && word != signs.end
+        })?;
+        println!("\n{}", tally.line());
         if !stays {
             return Ok(());
         }
-        // Guesses past the end of the answer don't belong to the talk.
-        text.truncate(shown);
-        if text[shown - 1] != end {
-            text.push(end);
+        if text[text.len() - 1] != signs.end {
+            text.push(signs.end);
         }
-        thinker.words = thinker.words.min(shown);
     }
+}
+
+/// Stays running and answers requests at this address, with room for talks of `room` words. Readings of long instructions are saved in `folder`.
+/// If WALTER_KEY_FILE names a file, callers have to show the key in it. Without one, only this computer can call.
+fn serve(path: &str, helper_path: &str, address: &str, effort: &str, ahead: usize, level: f32, room: usize, folder: &str) -> Result<(), String> {
+    chat::strength(effort).ok_or("the effort is low, medium, high or xhigh".to_string())?;
+    let key = match std::env::var("WALTER_KEY_FILE") {
+        Ok(path) => Some(std::fs::read_to_string(path.as_str()).map_err(|_| "the key can't be read".to_string())?.trim().to_string()),
+        Err(_) => None,
+    };
+    if key.as_ref().map_or(false, |key| key.len() < 16) {
+        return Err("the key is too short to keep anyone out".to_string());
+    }
+    let listener = TcpListener::bind(address).map_err(|_| "that address can't be used".to_string())?;
+    let is_ours = listener.local_addr().map(|address| address.ip().is_loopback()).unwrap_or(false);
+    if key.is_none() && !is_ours {
+        return Err("others could call at that address: set WALTER_KEY_FILE".to_string());
+    }
+    let model = Model::open(path)?;
+    let glimmer = Glimmer::open(&model, &Mapped::open(path)?)?;
+    let helper = open_helper(helper_path, &glimmer)?;
+    let words = Words::open(&model)?;
+    let signs = Signs::find(&words)?;
+    let number = |name: &str, other: f32| glimmer::real(&model, name).unwrap_or(other);
+    let way = Way {
+        ahead, level, heat: number("general.sampling.temp", 1.0), share: number("general.sampling.top_p", 0.95),
+        top: glimmer::whole(&model, "general.sampling.top_k").unwrap_or(64),
+    };
+    let mut thinker = start(&glimmer, helper.as_ref(), room, ahead)?;
+    let desk = Arc::new(Desk::new(words, signs, effort, thinker.room, key));
+    server::open_door(listener, desk.clone());
+    println!("[answering at {}]", address);
+    server::work(&mut thinker, &desk, &way, folder)
+}
+
+/// The numbered words that a request's talk becomes.
+fn render(path: &str, effort: &str, request: &str) -> Result<(), String> {
+    let words = Words::open(&Model::open(path)?)?;
+    let request = std::fs::read_to_string(request).map_err(|_| "the request can't be read".to_string())?;
+    let talk = chat::read(&Json::read(request.as_str())?, &words, &Signs::find(&words)?, effort)?;
+    let mut line = String::new();
+    for word in talk.text {
+        line.push_str(format!("{} ", word).as_str());
+    }
+    println!("{}", line);
+    Ok(())
 }
 
 /// The most words in a talk, beside the instructions.
 const TALK: usize = 4096;
+
+fn open_helper(path: &str, glimmer: &Glimmer) -> Result<Option<Helper>, String> {
+    if path == "-" {
+        return Ok(None);
+    }
+    Ok(Some(Helper::open(&Model::open(path)?, &Mapped::open(path)?, &glimmer.settings)?))
+}
+
+/// Lays the model out for the first graphics chip, with every size of group that it will need.
+fn start<'a>(glimmer: &'a Glimmer, helper: Option<&'a Helper>, room: usize, ahead: usize) -> Result<Thinker<'a>, String> {
+    let chips = graphics::chips()?;
+    let chip = chips.first().ok_or("there is no graphics chip".to_string())?;
+    let begin = Instant::now();
+    let mut thinker = Thinker::start(glimmer, helper, Graphics::start(chip)?, room)?;
+    thinker.prepare(chip::MOST, false)?;
+    for group in 1..=ahead + 1 {
+        thinker.prepare(group, true)?;
+    }
+    println!("[ready on {} in {:.1} s]", chip.name, begin.elapsed().as_secs_f64());
+    Ok(thinker)
+}
 
 fn run(words: &[String]) -> Result<(), String> {
     if words.len() == 4 && words[1] == "words" {
@@ -369,6 +364,12 @@ fn run(words: &[String]) -> Result<(), String> {
     } else if words.len() == 10 && words[1] == "ask" {
         let ahead = words[6].parse::<usize>().unwrap_or(0).min(chip::MOST - 1);
         ask(&words[2], &words[3], &words[4], &words[5], ahead, words[7].parse::<f32>().unwrap_or(0.0), words[8].parse::<usize>().unwrap_or(400), &words[9])
+    } else if words.len() == 10 && words[1] == "serve" {
+        let ahead = words[6].parse::<usize>().unwrap_or(0).min(chip::MOST - 1);
+        let room = words[8].parse::<usize>().unwrap_or(0).clamp(1024, 1 << 18);
+        serve(&words[2], &words[3], &words[4], &words[5], ahead, words[7].parse::<f32>().unwrap_or(0.0), room, &words[9])
+    } else if words.len() == 5 && words[1] == "render" {
+        render(&words[2], &words[3], &words[4])
     } else if words.len() == 2 && words[1] == "places" {
         places()
     } else if words.len() == 3 && words[1] == "info" {
@@ -383,6 +384,8 @@ fn run(words: &[String]) -> Result<(), String> {
         println!("walter multiply MODEL TABLE WORKERS   one table's math in each place, timed and compared");
         println!("walter words MODEL TEXT              which numbered words a text is");
         println!("walter ask MODEL HELPER INSTRUCTIONS EFFORT AHEAD LEVEL MOST QUESTION   the model's answer, in at most so many words");
+        println!("walter serve MODEL HELPER ADDRESS EFFORT AHEAD LEVEL ROOM FOLDER   stays running and answers chat completions requests");
+        println!("walter render MODEL EFFORT REQUEST   which numbered words a request becomes");
         println!("walter next MODEL PLACE LAYERS COUNT WORD...  the likeliest words to follow these numbered ones");
         Ok(())
     }

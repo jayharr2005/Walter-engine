@@ -1,0 +1,121 @@
+//! Reads a talk and writes the next message, guessing ahead and checking the guesses.
+use crate::chip::{self, Thinker};
+use crate::guess;
+use std::time::Instant;
+
+/// How the next word is chosen.
+pub struct Way {
+    /// How many words to guess ahead at most, and how likely the guesses must be to go on.
+    pub ahead: usize,
+    pub level: f32,
+    /// 0 always takes the likeliest word. 1 takes each as often as the model finds it likely.
+    pub heat: f32,
+    /// It chooses among this many of the likeliest words, and only among those that make up this share of the chances.
+    pub top: usize,
+    pub share: f32,
+}
+
+pub struct Dice(pub u64);
+
+impl Dice {
+    /// From 0 up to 1.
+    fn roll(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut n = self.0;
+        n = (n ^ n >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
+        n = (n ^ n >> 27).wrapping_mul(0x94d049bb133111eb);
+        ((n ^ n >> 31) >> 40) as f32 / 16777216.0
+    }
+}
+
+#[derive(Default)]
+pub struct Tally { pub read: usize, pub read_time: f64, pub wrote: usize, pub write_time: f64, pub turns: usize, pub guessed: usize, pub kept: usize, pub guess_time: f64 }
+
+impl Tally {
+    pub fn line(&self) -> String {
+        format!("[read {} words at {:.1}/s, wrote {} at {:.2}/s in {} passes, guessed {} kept {}, guessing took {:.1} of {:.1} s]",
+            self.read, self.read as f64 / self.read_time, self.wrote, (self.wrote - 1) as f64 / self.write_time, self.turns, self.guessed, self.kept, self.guess_time, self.write_time)
+    }
+}
+
+/// Takes in the talk's words up to this one, from where it is. Stops early, with false, if `goes_on` says so.
+pub fn read(thinker: &mut Thinker, text: &[usize], end: usize, goes_on: &mut dyn FnMut() -> bool) -> Result<bool, String> {
+    while thinker.words < end {
+        if !goes_on() {
+            return Ok(false);
+        }
+        let first = thinker.words;
+        thinker.think(&text[first..(first + chip::MOST).min(end)], false)?;
+    }
+    Ok(true)
+}
+
+fn choose(thinker: &Thinker, scores: &[f32], way: &Way, dice: &mut Dice) -> usize {
+    if way.heat <= 0.0 || way.top < 2 {
+        return guess::best(scores, 1)[0];
+    }
+    let words = guess::best(scores, way.top);
+    let mut chances = Vec::new();
+    for word in &words {
+        chances.push(scores[*word]);
+    }
+    thinker.glimmer.cap(&mut chances);
+    words[guess::draw(&chances, way.heat, way.share, dice.roll())]
+}
+
+/// Writes at most `most` words after the talk so far, and adds them to it. Each goes to `take`, which says whether to go on.
+/// A guess is kept only when it is the word that was chosen anyway, so guessing doesn't change what is written.
+pub fn write(thinker: &mut Thinker, text: &mut Vec<usize>, most: usize, way: &Way, dice: &mut Dice, take: &mut dyn FnMut(usize) -> bool) -> Result<Tally, String> {
+    let asked = text.len();
+    let mut tally = Tally::default();
+    let begin = Instant::now();
+    tally.read = asked - thinker.words;
+    let last_group = thinker.words + (tally.read - 1) / chip::MOST * chip::MOST;
+    read(thinker, text, last_group, &mut || true)?;
+    let count = thinker.glimmer.settings.words;
+    let scores = thinker.think(&text[last_group..], true)?;
+    let next = choose(thinker, &scores[scores.len() - count..], way, dice);
+    text.push(next);
+    tally.read_time = begin.elapsed().as_secs_f64();
+
+    let begin = Instant::now();
+    let mut shown = asked;
+    loop {
+        let mut is_over = false;
+        while shown < text.len() && !is_over {
+            shown += 1;
+            is_over = !take(text[shown - 1]) || shown - asked >= most;
+        }
+        if is_over {
+            break;
+        }
+        let mut group = vec![text[text.len() - 1]];
+        if way.ahead > 0 {
+            let begin = Instant::now();
+            if thinker.has_helper() {
+                let guess = thinker.guess(group[0], way.ahead, way.level)?;
+                group.extend_from_slice(&guess);
+            } else if let Some(from) = guess::look_back(text, 3) {
+                group.extend_from_slice(&text[from..(from + way.ahead).min(text.len())]);
+            }
+            tally.guess_time += begin.elapsed().as_secs_f64();
+        }
+        let scores = thinker.think(&group, true)?;
+        let mut picked = Vec::new();
+        for scores in scores.chunks_exact(count) {
+            picked.push(choose(thinker, scores, way, dice));
+        }
+        let good = guess::agreed(&group[1..], &picked);
+        text.extend_from_slice(&picked[..good + 1]);
+        thinker.back_to(thinker.words - (group.len() - 1 - good));
+        tally.turns += 1;
+        tally.guessed += group.len() - 1;
+        tally.kept += good;
+    }
+    // Guesses past the end of the answer don't belong to the talk.
+    text.truncate(shown);
+    thinker.back_to(shown);
+    tally.wrote = shown - asked;
+    tally.write_time = begin.elapsed().as_secs_f64();
+    Ok(tally)
+}

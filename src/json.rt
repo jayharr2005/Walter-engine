@@ -1,0 +1,263 @@
+//! JSON, as far as a chat needs it. Maps keep their order, and numbers stay as they were written.
+
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    Text(String),
+    List(Vec<Json>),
+    Map(Vec<(String, Json)>),
+}
+
+/// How deep lists and maps may sit in each other.
+const DEEPEST: usize = 100;
+
+impl Json {
+    pub fn read(text: &str) -> Result<Json, String> {
+        let mut reader = Reader { text: text.as_bytes(), at: 0 };
+        let found = reader.value(0)?;
+        reader.skip();
+        if reader.at < reader.text.len() { reader.wrong() } else { Ok(found) }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Json> {
+        if let Json::Map(pairs) = self {
+            for (key, value) in pairs {
+                if key.as_str() == name {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        if let Json::Text(text) = self { Some(text.as_str()) } else { None }
+    }
+
+    /// The text under this name, or nothing if there is none.
+    pub fn text_of(&self, name: &str) -> &str {
+        self.get(name).and_then(|value| value.text()).unwrap_or("")
+    }
+
+    pub fn number_of(&self, name: &str) -> Option<f64> {
+        if let Some(Json::Number(number)) = self.get(name) { number.parse::<f64>().ok() } else { None }
+    }
+
+    pub fn is_true(&self, name: &str) -> bool {
+        if let Some(Json::Bool(is_so)) = self.get(name) { *is_so } else { false }
+    }
+
+    pub fn list_of(&self, name: &str) -> &[Json] {
+        if let Some(Json::List(list)) = self.get(name) { list.as_slice() } else { &[] }
+    }
+
+    /// With a space after each comma and colon, as the model was trained to see it.
+    pub fn write(&self, to: &mut String) {
+        match self {
+            Json::Null => to.push_str("null"),
+            Json::Bool(is_so) => to.push_str(if *is_so { "true" } else { "false" }),
+            Json::Number(number) => to.push_str(number.as_str()),
+            Json::Text(text) => to.push_str(quote(text.as_str()).as_str()),
+            Json::List(list) => {
+                to.push('[');
+                for (i, one) in list.iter().enumerate() {
+                    if i > 0 {
+                        to.push_str(", ");
+                    }
+                    one.write(to);
+                }
+                to.push(']');
+            }
+            Json::Map(pairs) => {
+                to.push('{');
+                for (i, (key, value)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        to.push_str(", ");
+                    }
+                    to.push_str(quote(key.as_str()).as_str());
+                    to.push_str(": ");
+                    value.write(to);
+                }
+                to.push('}');
+            }
+        }
+    }
+
+    pub fn written(&self) -> String {
+        let mut text = String::new();
+        self.write(&mut text);
+        text
+    }
+}
+
+pub fn quote(text: &str) -> String {
+    let mut to = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => to.push_str("\\\""),
+            '\\' => to.push_str("\\\\"),
+            '\n' => to.push_str("\\n"),
+            '\r' => to.push_str("\\r"),
+            '\t' => to.push_str("\\t"),
+            '\u{8}' => to.push_str("\\b"),
+            '\u{c}' => to.push_str("\\f"),
+            c if (c as u32) < 32 => to.push_str(format!("\\u{:04x}", c as u32).as_str()),
+            c => to.push(c),
+        }
+    }
+    to.push('"');
+    to
+}
+
+struct Reader<'a> { text: &'a [u8], at: usize }
+
+impl<'a> Reader<'a> {
+    fn wrong<T>(&self) -> Result<T, String> {
+        Err(format!("that isn't JSON at byte {}", self.at))
+    }
+
+    fn next(&self) -> u8 {
+        if self.at < self.text.len() { self.text[self.at] } else { 0 }
+    }
+
+    fn skip(&mut self) {
+        while matches!(self.next(), b' ' | b'\n' | b'\r' | b'\t') {
+            self.at += 1;
+        }
+    }
+
+    fn takes(&mut self, word: &str) -> bool {
+        let is_next = self.text[self.at..].starts_with(word.as_bytes());
+        if is_next {
+            self.at += word.len();
+        }
+        is_next
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > DEEPEST {
+            return Err("that JSON is too deep".to_string());
+        }
+        self.skip();
+        match self.next() {
+            b'"' => Ok(Json::Text(self.string()?)),
+            b'[' => {
+                self.at += 1;
+                let mut list = Vec::new();
+                self.skip();
+                if self.takes("]") {
+                    return Ok(Json::List(list));
+                }
+                loop {
+                    list.push(self.value(depth + 1)?);
+                    self.skip();
+                    if self.takes("]") {
+                        return Ok(Json::List(list));
+                    }
+                    if !self.takes(",") {
+                        return self.wrong();
+                    }
+                }
+            }
+            b'{' => {
+                self.at += 1;
+                let mut pairs: Vec<(String, Json)> = Vec::new();
+                self.skip();
+                if self.takes("}") {
+                    return Ok(Json::Map(pairs));
+                }
+                loop {
+                    self.skip();
+                    let key = self.string()?;
+                    self.skip();
+                    if !self.takes(":") {
+                        return self.wrong();
+                    }
+                    let value = self.value(depth + 1)?;
+                    pairs.push((key, value));
+                    self.skip();
+                    if self.takes("}") {
+                        return Ok(Json::Map(pairs));
+                    }
+                    if !self.takes(",") {
+                        return self.wrong();
+                    }
+                }
+            }
+            b't' if self.takes("true") => Ok(Json::Bool(true)),
+            b'f' if self.takes("false") => Ok(Json::Bool(false)),
+            b'n' if self.takes("null") => Ok(Json::Null),
+            b'-' | b'0'..=b'9' => {
+                let start = self.at;
+                while matches!(self.next(), b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    self.at += 1;
+                }
+                let number = String::from_utf8_lossy(&self.text[start..self.at]).into_owned();
+                if number.parse::<f64>().is_err() {
+                    return self.wrong();
+                }
+                Ok(Json::Number(number))
+            }
+            _ => self.wrong(),
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if !self.takes("\"") {
+            return self.wrong();
+        }
+        let mut bytes = Vec::new();
+        loop {
+            if self.at >= self.text.len() || self.next() < 32 {
+                return self.wrong();
+            }
+            let byte = self.next();
+            self.at += 1;
+            if byte == b'"' {
+                return String::from_utf8(bytes).map_err(|_| "that JSON has broken letters".to_string());
+            }
+            if byte != b'\\' {
+                bytes.push(byte);
+                continue;
+            }
+            let sign = self.next();
+            self.at += 1;
+            let c = match sign {
+                b'"' | b'\\' | b'/' => sign as char,
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'u' => {
+                    let mut number = self.four()?;
+                    // Letters past the first 65536 come as two halves.
+                    if number >= 0xd800 && number < 0xdc00 && self.takes("\\u") {
+                        let low = self.four()?;
+                        number = if low >= 0xdc00 && low < 0xe000 { 0x10000 + ((number - 0xd800) << 10) + (low - 0xdc00) } else { 0xfffd };
+                    }
+                    char::from_u32(number).unwrap_or('\u{fffd}')
+                }
+                _ => return self.wrong(),
+            };
+            let mut room = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut room).as_bytes());
+        }
+    }
+
+    fn four(&mut self) -> Result<u32, String> {
+        let mut number = 0;
+        for _ in 0..4 {
+            let digit = match self.next() {
+                c @ b'0'..=b'9' => c - b'0',
+                c @ b'a'..=b'f' => c - b'a' + 10,
+                c @ b'A'..=b'F' => c - b'A' + 10,
+                _ => return self.wrong(),
+            };
+            number = number * 16 + digit as u32;
+            self.at += 1;
+        }
+        Ok(number)
+    }
+}

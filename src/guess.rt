@@ -39,3 +39,27 @@ pub fn best(scores: &[f32], count: usize) -> Vec<usize> {
     }
     best
 }
+
+/// Which of these scores, highest first, a roll from 0 up to 1 falls on. Only the likeliest that make up `share` of the chances count.
+pub fn draw(scores: &[f32], heat: f32, share: f32, roll: f32) -> usize {
+    let mut chances = Vec::new();
+    let mut all = 0.0;
+    for score in scores {
+        let chance = ((*score - scores[0]) / heat).exp();
+        chances.push(chance);
+        all += chance;
+    }
+    let (mut count, mut sum) = (0, 0.0);
+    while count < chances.len() && (count == 0 || sum < share * all) {
+        sum += chances[count];
+        count += 1;
+    }
+    let mut left = roll * sum;
+    for i in 0..count {
+        left -= chances[i];
+        if left < 0.0 {
+            return i;
+        }
+    }
+    0
+}

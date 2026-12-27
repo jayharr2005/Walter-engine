@@ -1,12 +1,13 @@
 //! Glimmer's thinking on a graphics chip, a group of words at a time.
 use crate::glimmer::{AFTER, Glimmer, Settings, level, scaled};
 use crate::graphics::{Graphics, Orders, Ready, Shared, spread};
+use crate::guess::agreed;
 use crate::helper::Helper;
-use crate::model::Mapped;
 use crate::processor;
 use crate::shader::{self, Finding};
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 
 /// `is_full` if its numbers are 16 bits each and not 4.
 struct Table { shared: Shared, columns: usize, rows: usize, is_full: bool }
@@ -44,6 +45,7 @@ struct Aid<'a> {
     seen: Shared, seen_sums: Shared,
     key: Shared, value: Shared, amounts: Shared, blended: Shared, blended_sums: Shared, hints: Shared,
     plans: Vec<Plan>,
+    ring: u32,
 }
 
 /// Writes the orders for groups of `words` words.
@@ -87,7 +89,7 @@ impl<'g> Writer<'g> {
 struct Plan { words: usize, has_scores: bool, orders: Orders }
 
 pub struct Thinker<'a> {
-    glimmer: &'a Glimmer,
+    pub glimmer: &'a Glimmer,
     graphics: Graphics,
     layers: Vec<Layer>,
     scores: Table,
@@ -98,12 +100,20 @@ pub struct Thinker<'a> {
     aid: Option<Aid<'a>>,
     /// The most words it can keep in mind.
     pub room: usize,
-    /// How many words it has in mind. Lower it to forget the latest ones.
+    /// How many words it has in mind.
     pub words: usize,
+    /// The most it has had in mind since it was empty.
+    reached: usize,
+    /// `RING`, or 0 if there is room for every word.
+    ring: usize,
 }
 
 /// The most words in a group.
 pub const MOST: usize = 16;
+
+/// How many words the layers that only look back as far as the window keep, before they write over the oldest. A power of two.
+/// What it has beyond the window is how far back a talk can go without reading it all again.
+const RING: usize = 8192;
 
 impl Graphics {
     fn table(&self, bytes: &'static [u8], columns: usize, rows: usize) -> Result<Table, String> {
@@ -127,10 +137,15 @@ impl<'a> Thinker<'a> {
     pub fn start(glimmer: &'a Glimmer, helper: Option<&'a Helper>, graphics: Graphics, room: usize) -> Result<Thinker<'a>, String> {
         let s = &glimmer.settings;
         let room = room.next_multiple_of(64);
+        let ring = if room > RING { RING } else { 0 };
+        if ring > 0 && s.window + MOST >= ring {
+            return Err("the model looks back too far".to_string());
+        }
         let (all, kept) = (s.heads * s.size, s.keepers * s.size);
         let g = &graphics;
         let mut layers = Vec::new();
         for layer in &glimmer.layers {
+            let rows = if layer.is_near && ring > 0 { ring } else { room };
             layers.push(Layer {
                 ask: g.table(layer.ask, s.width, all)?,
                 key: g.table(layer.key, s.width, kept)?,
@@ -146,8 +161,8 @@ impl<'a> Thinker<'a> {
                 after_inner_norm: g.list(&layer.after_inner_norm)?,
                 ask_norm: g.list(&layer.ask_norm)?,
                 key_norm: g.list(&layer.key_norm)?,
-                keys: g.empty(room * kept)?,
-                values: g.empty(room * kept)?,
+                keys: g.empty(rows * kept)?,
+                values: g.empty(rows * kept)?,
                 is_near: layer.is_near,
             });
         }
@@ -169,10 +184,10 @@ impl<'a> Thinker<'a> {
         let scores = g.table(glimmer.scores, s.width, s.words)?;
         let (last_norm, turns) = (g.list(&glimmer.last_norm)?, g.list(&turns)?);
         let aid = match helper {
-            Some(helper) => Some(Aid::start(helper, g, s, room)?),
+            Some(helper) => Some(Aid::start(helper, g, s, if ring > 0 { ring } else { room }, ring)?),
             None => None,
         };
-        Ok(Thinker { glimmer, graphics, layers, scores, last_norm, turns, work, plans: Vec::new(), aid, room, words: 0 })
+        Ok(Thinker { glimmer, graphics, layers, scores, last_norm, turns, work, plans: Vec::new(), aid, room, words: 0, reached: 0, ring })
     }
 
     /// The orders for a group of this many words.
@@ -184,10 +199,11 @@ impl<'a> Thinker<'a> {
         let mut to = Writer::new(g, words, self.layers.len() * 16 + 64)?;
         let mut place = Vec::new();
         for is_near in [false, true] {
+            let ring = if is_near { self.ring as u32 } else { 0 };
             place.push((
-                g.program(&shader::heads(heads, size, s.before, is_near, false, false), 7)?,
-                g.program(&shader::heads(keepers, size, s.before, is_near, true, false), 7)?,
-                g.program(&shader::recall(heads, keepers, size, if is_near { s.window as u32 } else { 0 }, 0), 7)?,
+                g.program(&shader::heads(heads, size, s.before, is_near, false, false, 0), 7)?,
+                g.program(&shader::heads(keepers, size, s.before, is_near, true, false, ring), 7)?,
+                g.program(&shader::recall(heads, keepers, size, if is_near { s.window as u32 } else { 0 }, 0, ring), 7)?,
             ));
         }
         let settle = g.program(&shader::settle(s.width as u32, Finding::Levelled(AFTER), s.before), 6)?;
@@ -276,33 +292,46 @@ impl<'a> Thinker<'a> {
         Ok(aid.helper.pick(last, &w.scores.reals(words * s.words), &aid.hints.reals(words * aid.helper.rank), level))
     }
 
-    /// Every list that holds what it has in mind, with how many bytes each word takes in it.
-    fn mind(&self) -> Vec<(Shared, usize)> {
+    /// Forgets all but the first `words`. If the layers that keep only the latest words no longer have what they need for that,
+    /// it forgets everything.
+    pub fn back_to(&mut self, words: usize) {
+        if words >= self.words {
+            return;
+        }
+        let is_kept = self.ring == 0 || self.reached - words < self.ring - self.glimmer.settings.window - MOST;
+        self.words = if is_kept { words } else { 0 };
+        if self.words == 0 {
+            self.reached = 0;
+        }
+    }
+
+    /// Every list that holds what it has in mind of this many words, with how many of its bytes do.
+    fn mind(&self, words: usize) -> Vec<(Shared, usize)> {
         let s = &self.glimmer.settings;
+        let latest = if self.ring > 0 { words.min(self.ring) } else { words };
         let mut lists = Vec::new();
         for layer in &self.layers {
-            lists.push((layer.keys, s.keepers * s.size * 4));
-            lists.push((layer.values, s.keepers * s.size * 4));
+            let bytes = if layer.is_near { latest } else { words } * s.keepers * s.size * 4;
+            lists.push((layer.keys, bytes));
+            lists.push((layer.values, bytes));
         }
         if let Some(aid) = &self.aid {
             for layer in &aid.layers {
-                lists.push((layer.keys, aid.helper.keepers * s.size * 4));
-                lists.push((layer.values, aid.helper.keepers * s.size * 4));
+                lists.push((layer.keys, latest * aid.helper.keepers * s.size * 4));
+                lists.push((layer.values, latest * aid.helper.keepers * s.size * 4));
             }
         }
         lists
     }
 
-    /// The start of a saved file: what it was made with, and the words.
-    fn heading(&self, words: &[usize]) -> Vec<u8> {
+    /// The start of a saved file: what it was made with.
+    fn heading(&self) -> Vec<u8> {
         let mut heading = b"walter.rt mind 1".to_vec();
         heading.extend_from_slice(&self.glimmer.scores[..64]);
         if let Some(aid) = &self.aid {
             heading.extend_from_slice(&aid.helper.join[..64]);
         }
-        for number in [self.layers.len(), words.len()].iter().chain(words) {
-            heading.extend_from_slice(&(*number as u32).to_le_bytes());
-        }
+        heading.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
         heading
     }
 
@@ -312,32 +341,60 @@ impl<'a> Thinker<'a> {
             return Err("those aren't the words it has in mind".to_string());
         }
         let failed = |_| "what was read can't be saved".to_string();
-        // It gets its name only once it is whole.
+        // It gets its name only once it is whole, and only its owner may read it.
         let part = format!("{}.part", path);
-        let mut file = File::create(&part).map_err(failed)?;
-        file.write_all(&self.heading(words)).map_err(failed)?;
-        for (list, bytes) in self.mind() {
-            file.write_all(&list.copy(bytes * words.len())).map_err(failed)?;
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(part.as_str()).map_err(failed)?;
+        file.write_all(&self.heading()).map_err(failed)?;
+        for number in [words.len()].iter().chain(words) {
+            file.write_all(&(*number as u32).to_le_bytes()).map_err(failed)?;
         }
-        std::fs::rename(&part, path).map_err(failed)
+        for (list, bytes) in self.mind(words.len()) {
+            file.write_all(&list.copy(bytes)).map_err(failed)?;
+        }
+        std::fs::rename(part.as_str(), path).map_err(failed)
     }
 
-    /// Brings back what was saved, if it was these words with this model and helper.
-    pub fn bring_back(&mut self, path: &str, words: &[usize]) -> Result<bool, String> {
-        let Ok(file) = Mapped::open(path) else { return Ok(false) };
-        let heading = self.heading(words);
-        match file.part(0, heading.len()) {
-            Ok(start) if start == heading.as_slice() && words.len() <= self.room => {}
-            _ => return Ok(false),
+    /// A saved file, and the words it is of, if it was made with this model and helper and there is room for it.
+    fn open_saved(&self, path: &str) -> Option<(File, Vec<usize>)> {
+        let mut file = File::open(path).ok()?;
+        let heading = self.heading();
+        let mut start = vec![0u8; heading.len() + 4];
+        file.read_exact(&mut start).ok()?;
+        let count = start.split_off(heading.len());
+        let count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]) as usize;
+        if start != heading || count > self.room {
+            return None;
         }
-        let mut at = heading.len();
-        for (list, bytes) in self.mind() {
-            list.fill(file.part(at as u64, bytes * words.len())?);
-            at += bytes * words.len();
+        let mut bytes = vec![0u8; count * 4];
+        file.read_exact(&mut bytes).ok()?;
+        let mut words = Vec::new();
+        for four in bytes.chunks_exact(4) {
+            words.push(u32::from_le_bytes([four[0], four[1], four[2], four[3]]) as usize);
         }
-        self.words = words.len();
-        Ok(true)
+        Some((file, words))
     }
+
+    pub fn saved(&self, path: &str) -> Vec<usize> {
+        self.open_saved(path).map(|(_, words)| words).unwrap_or_default()
+    }
+
+    /// Brings back what was saved, as far as it is of the same words as these. `words` says how many that is.
+    pub fn bring_back(&mut self, path: &str, words: &[usize]) -> Result<(), String> {
+        let Some((mut file, saved)) = self.open_saved(path) else { return Ok(()) };
+        // Until all of it is back, it has nothing in mind.
+        self.back_to(0);
+        for (list, bytes) in self.mind(saved.len()) {
+            let mut part = vec![0u8; bytes];
+            file.read_exact(&mut part).map_err(|_| "what was saved can't be read".to_string())?;
+            list.fill(&part);
+        }
+        self.words = saved.len();
+        self.reached = saved.len();
+        self.back_to(agreed(&saved, words));
+        Ok(())
+    }
+
+    pub fn has_helper(&self) -> bool { self.aid.is_some() }
 
     /// Takes in a group of words. Gives every word's raw score for coming next, after each of the group, if `wants_scores`.
     /// `Glimmer::cap` brings them to the model's own scale; their order is the same.
@@ -364,6 +421,7 @@ impl<'a> Thinker<'a> {
             }
         }
         self.words += words.len();
+        self.reached = self.reached.max(self.words);
         if !wants_scores {
             return Ok(Vec::new());
         }
@@ -372,7 +430,7 @@ impl<'a> Thinker<'a> {
 }
 
 impl<'a> Aid<'a> {
-    fn start(helper: &'a Helper, g: &Graphics, s: &Settings, room: usize) -> Result<Aid<'a>, String> {
+    fn start(helper: &'a Helper, g: &Graphics, s: &Settings, rows: usize, ring: usize) -> Result<Aid<'a>, String> {
         let (all, kept, amounts, parts) = (s.heads * s.size, helper.keepers * s.size, s.width / helper.shared * 4, helper.seen.len());
         let mut layers = Vec::new();
         for layer in &helper.layers {
@@ -392,8 +450,8 @@ impl<'a> Aid<'a> {
                 inner_norm: g.list(&layer.inner_norm)?,
                 ask_norm: g.list(&layer.ask_norm)?,
                 key_norm: g.list(&layer.key_norm)?,
-                keys: g.empty(room * kept)?,
-                values: g.empty(room * kept)?,
+                keys: g.empty(rows * kept)?,
+                values: g.empty(rows * kept)?,
             });
         }
         Ok(Aid {
@@ -405,6 +463,7 @@ impl<'a> Aid<'a> {
             blended: g.empty(MOST * s.width)?, blended_sums: g.empty(MOST * s.width / 32)?,
             hints: g.share((MOST * helper.rank * 4) as u64, true)?,
             plans: Vec::new(),
+            ring: ring as u32,
         })
     }
 
@@ -413,7 +472,7 @@ impl<'a> Aid<'a> {
         let keepers = self.helper.keepers as u32;
         let g = to.graphics;
         let settle = g.program(&shader::settle(s.width as u32, Finding::Alone, s.before), 6)?;
-        let ready_key = g.program(&shader::heads(keepers, s.size as u32, s.before, true, true, true), 7)?;
+        let ready_key = g.program(&shader::heads(keepers, s.size as u32, s.before, true, true, true, self.ring), 7)?;
         // The scores may still be reading the lists that this writes to.
         to.orders.wait();
         to.multiply(&self.join, self.seen, self.seen_sums, w.found)?;
@@ -434,9 +493,9 @@ impl<'a> Aid<'a> {
         let mut to = Writer::new(g, words, self.layers.len() * 24 + 8)?;
         let (n, width, shared) = (words as u32, s.width as u32, self.helper.shared as u32);
         let (heads, keepers, size) = (s.heads as u32, self.helper.keepers as u32, s.size as u32);
-        let ready_ask = g.program(&shader::heads(heads, size, s.before, true, false, true), 7)?;
-        let ready_key = g.program(&shader::heads(keepers, size, s.before, true, true, true), 7)?;
-        let recall = g.program(&shader::recall(heads, keepers, size, self.helper.window as u32, n), 7)?;
+        let ready_ask = g.program(&shader::heads(heads, size, s.before, true, false, true, 0), 7)?;
+        let ready_key = g.program(&shader::heads(keepers, size, s.before, true, true, true, self.ring), 7)?;
+        let recall = g.program(&shader::recall(heads, keepers, size, self.helper.window as u32, n, self.ring), 7)?;
         let settle = g.program(&shader::settle(width, Finding::AsItIs, s.before), 6)?;
         let blend = g.program(&shader::blend(n * s.inner as u32), 4)?;
         let going_in = g.program(&shader::neighbours(n, width, shared, 0), 5)?;

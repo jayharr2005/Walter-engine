@@ -1,0 +1,421 @@
+//! A talk in the form that Glimmer was trained on: what goes in, and what its answer is made of.
+use crate::json::{Json, quote};
+use crate::words::Words;
+
+pub struct Signs { pub begin: usize, pub start: usize, pub message: usize, pub end: usize, pub pause: usize }
+
+impl Signs {
+    pub fn find(words: &Words) -> Result<Signs, String> {
+        Ok(Signs {
+            begin: words.sign("<|begin_of_text|>")?, start: words.sign("<|start|>")?, message: words.sign("<|message|>")?,
+            end: words.sign("<|eot|>")?, pause: words.sign("<|eom|>")?,
+        })
+    }
+}
+
+pub struct Tool { name: String, form: Json }
+
+/// A talk that waits for the model's answer.
+pub struct Talk {
+    pub text: Vec<usize>,
+    /// How many of its words are the instructions and tools, which stay the same from one question to the next.
+    pub fixed: usize,
+    pub tools: Vec<Tool>,
+}
+
+/// How hard the model is asked to think.
+pub fn strength(effort: &str) -> Option<usize> {
+    match effort {
+        "none" | "minimal" | "low" => Some(8),
+        "medium" => Some(32),
+        "high" => Some(256),
+        "xhigh" | "max" => Some(512),
+        _ => None,
+    }
+}
+
+/// The text with every `from` turned into `to`.
+fn swap(text: &str, from: &str, to: &str) -> String {
+    let mut made = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(from) {
+        made.push_str(before);
+        made.push_str(to);
+        rest = after;
+    }
+    made.push_str(rest);
+    made
+}
+
+fn swap_all(text: &str, pairs: &[(&str, &str)]) -> String {
+    let mut text = text.to_string();
+    for (from, to) in pairs {
+        text = swap(text.as_str(), from, to);
+    }
+    text
+}
+
+/// Text from outside can't hold the model's own signs.
+fn plain(text: &str) -> String {
+    swap_all(text, &[("<|", "< |"), ("<image>", "< image>"), ("<video>", "< video>")])
+}
+
+fn plain_line(text: &str) -> String {
+    swap_all(plain(text).as_str(), &[("\r", " "), ("\n", " ")])
+}
+
+fn plain_name(text: &str) -> String {
+    swap_all(plain_line(text).as_str(), &[("&", "&amp;"), ("\"", "&quot;"), ("'", "&#39;"), ("<", "&lt;"), (">", "&gt;")])
+}
+
+fn real_name(text: &str) -> String {
+    swap_all(text, &[("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")])
+}
+
+const CALLING: &str = "In this environment you have access to a set of tools you can use to answer the user's question.
+
+You can invoke a function by writing a \"<atem:function_calls>\" block like the following:
+<atem:function_calls>
+<atem:invoke name=\"$FUNCTION_NAME\">
+<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>
+...
+</atem:invoke>
+</atem:function_calls>
+
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+Here are the functions available in JSONSchema format:
+// Tool metadata
+{\"name\": \"\", \"description\": \"\"}
+// Function schemas";
+
+const EXAMPLES: &str = "
+
+Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+
+to=example_tool_name_1.example_function_name_1
+
+<atem:function_calls>
+<atem:invoke name=\"example_tool_name_1.example_function_name_1\">
+<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+to=example_tool_name_2.example_function_name_2
+
+<atem:function_calls>
+<atem:invoke name=\"example_tool_name_2.example_function_name_2\">
+<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter
+that can span
+\"multiple\" lines
+</atem:parameter>
+<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+Tool Use Constraints:
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
+
+/// The first message: who the model is, what it was told, its tools, and how hard to think. `form` is what an answer has to look like.
+pub fn system(told: &str, tools: &[Tool], form: Option<&Json>, strength: usize) -> String {
+    let mut text = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.".to_string();
+    let told = swap_all(plain(told).as_str(), &[("Reasoning effort", "Reasoning strength"), ("Reasoning Effort", "Reasoning Strength"), ("reasoning effort", "reasoning strength"), ("REASONING EFFORT", "REASONING STRENGTH")]);
+    if !told.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(told.as_str());
+    }
+    if !tools.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(CALLING);
+        for tool in tools {
+            let mut form = match tool.form.get("parameters") {
+                Some(Json::Map(pairs)) if !pairs.is_empty() => tool.form.get("parameters").map(|form| form.written()).unwrap_or_default(),
+                _ => "{\"type\": \"object\", \"properties\": {}}".to_string(),
+            };
+            if tool.form.get("parameters").and_then(|form| form.get("additionalProperties")).is_none() {
+                form.pop();
+                form.push_str(", \"additionalProperties\": false}");
+            }
+            let (name, about) = (quote(tool.name.as_str()), quote(tool.form.text_of("description")));
+            text.push_str(format!("\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}", plain(name.as_str()), plain(about.as_str()), plain(form.as_str())).as_str());
+        }
+        text.push_str(EXAMPLES);
+    }
+    if let Some(form) = form {
+        text.push_str("\n\nIn your final response to the user's latest message the output must adhere to the following json schema: ");
+        text.push_str(plain(form.written().as_str()).as_str());
+    }
+    let mut low = String::new();
+    for c in told.chars() {
+        low.push(c.to_ascii_lowercase());
+    }
+    if !low.contains("reasoning strength:") {
+        text.push_str(format!("\n\nReasoning strength: {}.", strength).as_str());
+    }
+    text.push_str("\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+    if !tools.is_empty() {
+        text.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    text.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", ");
+    if !tools.is_empty() {
+        text.push_str(format!("\"[func_name] (e.g., {})\", ", plain_line(tools[0].name.as_str())).as_str());
+    }
+    text.push_str("\"user\".");
+    text
+}
+
+/// Adds a message to the talk.
+pub fn say(text: &mut Vec<usize>, words: &Words, signs: &Signs, who: &str, what: &str, last: usize) -> Result<(), String> {
+    text.push(signs.start);
+    text.extend_from_slice(&words.read(who)?);
+    text.push(signs.message);
+    text.extend_from_slice(&words.read(what)?);
+    text.push(last);
+    Ok(())
+}
+
+/// Leaves the talk where the model's answer goes.
+pub fn give_turn(text: &mut Vec<usize>, words: &Words, signs: &Signs) -> Result<(), String> {
+    text.push(signs.start);
+    text.extend_from_slice(&words.read("assistant")?);
+    Ok(())
+}
+
+/// What a message says. It may come as one text or in parts.
+fn content(message: &Json) -> Result<String, String> {
+    let mut text = String::new();
+    match message.get("content") {
+        Some(Json::Text(whole)) => text.push_str(whole.as_str()),
+        Some(Json::List(parts)) => {
+            for part in parts {
+                match part.text_of("type") {
+                    "text" | "input_text" | "output_text" => text.push_str(part.text_of("text")),
+                    _ => return Err("the model here only reads text".to_string()),
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(text)
+}
+
+/// A call as the model writes it.
+fn call(name: &str, arguments: &Json) -> String {
+    let mut text = format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", plain_name(name));
+    if let Json::Map(pairs) = arguments {
+        for (key, value) in pairs {
+            let value = match value.text() {
+                Some(text) => text.to_string(),
+                None => value.written(),
+            };
+            text.push_str(format!("<atem:parameter name=\"{}\">{}</atem:parameter>\n", plain_name(key.as_str()), plain(value.as_str())).as_str());
+        }
+    }
+    text.push_str("</atem:invoke>\n</atem:function_calls>");
+    text
+}
+
+/// The talk in a request in the common "chat completions" form.
+pub fn read(request: &Json, words: &Words, signs: &Signs, effort: &str) -> Result<Talk, String> {
+    let messages = request.list_of("messages");
+    if messages.is_empty() {
+        return Err("there are no messages".to_string());
+    }
+    let mut tools = Vec::new();
+    if request.text_of("tool_choice") != "none" {
+        for tool in request.list_of("tools") {
+            let form = tool.get("function").unwrap_or(tool);
+            if form.text_of("name").is_empty() {
+                return Err("a tool has no name".to_string());
+            }
+            tools.push(Tool { name: form.text_of("name").to_string(), form: Json::read(form.written().as_str())? });
+        }
+    }
+    let wanted = match request.text_of("reasoning_effort") {
+        "" => request.get("reasoning").map(|reasoning| reasoning.text_of("effort")).unwrap_or(""),
+        effort => effort,
+    };
+    let strength = strength(wanted).or(strength(effort)).ok_or("the effort is low, medium, high or xhigh".to_string())?;
+    let is_told = matches!(messages[0].text_of("role"), "system" | "developer");
+    let told = if is_told { content(&messages[0])? } else { String::new() };
+    let form = request.get("response_format").and_then(|form| form.get("json_schema")).and_then(|form| form.get("schema"));
+    let mut text = vec![signs.begin];
+    say(&mut text, words, signs, "system", system(told.as_str(), &tools, form, strength).as_str(), signs.end)?;
+    let fixed = text.len();
+
+    // The names of the tools that were called, by the calls' own names.
+    let mut called: Vec<(String, String)> = Vec::new();
+    for (i, message) in messages.iter().enumerate().skip(is_told as usize) {
+        let role = message.text_of("role");
+        let said = plain(content(message)?.as_str());
+        match role {
+            "system" | "developer" | "user" => say(&mut text, words, signs, role, said.as_str(), signs.end)?,
+            "tool" => {
+                let id = message.text_of("tool_call_id");
+                let mut name = message.text_of("name");
+                if name.is_empty() {
+                    name = id;
+                    for (other, tool) in &called {
+                        if other.as_str() == id {
+                            name = tool.as_str();
+                        }
+                    }
+                }
+                let who = format!("tool {}", plain_line(name));
+                say(&mut text, words, signs, who.as_str(), format!("<tool_output name=\"{}\">\n{}\n</tool_output>", plain_name(name), said).as_str(), signs.end)?;
+            }
+            "assistant" => {
+                let thought = match message.text_of("reasoning_content") {
+                    "" => message.text_of("reasoning"),
+                    thought => thought,
+                };
+                if !thought.is_empty() {
+                    say(&mut text, words, signs, "assistant to=self", plain(thought).as_str(), signs.pause)?;
+                }
+                let calls = message.list_of("tool_calls");
+                if calls.is_empty() {
+                    if !said.is_empty() || thought.is_empty() {
+                        say(&mut text, words, signs, "assistant to=user", said.as_str(), signs.end)?;
+                    }
+                    continue;
+                }
+                if !said.is_empty() {
+                    say(&mut text, words, signs, "assistant to=commentary", said.as_str(), signs.pause)?;
+                }
+                let goes_on = i + 1 < messages.len() && messages[i + 1].text_of("role") == role;
+                for (n, one) in calls.iter().enumerate() {
+                    let function = one.get("function").unwrap_or(one);
+                    let name = function.text_of("name");
+                    called.push((one.text_of("id").to_string(), name.to_string()));
+                    let arguments = match function.get("arguments") {
+                        // Arguments that can't be read go back as they were written.
+                        Some(Json::Text(text)) => Json::read(text.as_str()).unwrap_or(Json::Map(vec![("arguments".to_string(), Json::Text(text.clone()))])),
+                        _ => Json::Null,
+                    };
+                    let last = if n + 1 < calls.len() || goes_on { signs.pause } else { signs.end };
+                    let who = format!("assistant to={}", plain_line(name));
+                    say(&mut text, words, signs, who.as_str(), call(name, &arguments).as_str(), last)?;
+                }
+            }
+            _ => return Err(format!("a message is from \"{}\", which isn't anyone the model knows", role)),
+        }
+    }
+    give_turn(&mut text, words, signs)?;
+    Ok(Talk { text, fixed, tools })
+}
+
+/// A part of the model's answer.
+pub enum Piece {
+    Thought(String),
+    Said(String),
+    /// A tool to call, and its arguments as JSON.
+    Call(String, String),
+}
+
+/// Takes the model's answer apart as it is written.
+pub struct Answer<'a> {
+    words: &'a Words,
+    signs: &'a Signs,
+    tools: &'a [Tool],
+    is_heading: bool,
+    /// Who the message is to.
+    to: String,
+    /// What isn't passed on yet: a heading, a call, or part of a letter.
+    held: Vec<u8>,
+    has_said: bool,
+    is_first: bool,
+}
+
+impl<'a> Answer<'a> {
+    pub fn new(words: &'a Words, signs: &'a Signs, tools: &'a [Tool]) -> Answer<'a> {
+        Answer { words, signs, tools, is_heading: true, to: String::new(), held: Vec::new(), has_said: false, is_first: true }
+    }
+
+    pub fn take(&mut self, word: usize) -> Option<Piece> {
+        if word == self.signs.message {
+            let heading = String::from_utf8_lossy(&self.held).into_owned();
+            self.to = match heading.as_str().split_once("to=") {
+                Some((_, to)) => to.trim().to_string(),
+                None => "user".to_string(),
+            };
+            self.held = Vec::new();
+            self.is_heading = false;
+            self.is_first = true;
+            return None;
+        }
+        if word == self.signs.start || word == self.signs.end || word == self.signs.pause {
+            let held = String::from_utf8_lossy(&self.held).into_owned();
+            self.held = Vec::new();
+            let is_heading = self.is_heading;
+            self.is_heading = true;
+            if is_heading || held.is_empty() {
+                return None;
+            }
+            return Some(match self.to.as_str() {
+                "self" => Piece::Thought(held),
+                "user" | "commentary" => Piece::Said(held),
+                _ => self.call(held.as_str()),
+            });
+        }
+        self.held.extend_from_slice(&self.words.bytes(word));
+        if self.is_heading || !matches!(self.to.as_str(), "self" | "user" | "commentary") {
+            return None;
+        }
+        // The last letter may still be missing some of its bytes.
+        let mut whole = self.held.len();
+        for back in 1..=self.held.len().min(3) {
+            let byte = self.held[self.held.len() - back];
+            if byte >= 0xc0 {
+                let size = if byte >= 0xf0 { 4 } else if byte >= 0xe0 { 3 } else { 2 };
+                if size > back {
+                    whole = self.held.len() - back;
+                }
+                break;
+            }
+        }
+        if whole == 0 {
+            return None;
+        }
+        let rest = self.held.split_off(whole);
+        let mut text = String::from_utf8_lossy(&self.held).into_owned();
+        self.held = rest;
+        if self.to.as_str() == "self" {
+            return Some(Piece::Thought(text));
+        }
+        if self.is_first && self.has_said {
+            text = format!("\n\n{}", text);
+        }
+        self.is_first = false;
+        self.has_said = true;
+        Some(Piece::Said(text))
+    }
+
+    fn call(&self, text: &str) -> Piece {
+        let mut name = self.to.clone();
+        let mut rest = text;
+        if let Some((_, after)) = rest.split_once("<atem:invoke name=\"") {
+            if let Some((found, after)) = after.split_once("\">") {
+                name = real_name(found);
+                rest = after;
+            }
+        }
+        let mut form = None;
+        for tool in self.tools {
+            if tool.name.as_str() == name.as_str() {
+                form = tool.form.get("parameters").and_then(|form| form.get("properties"));
+            }
+        }
+        let mut pairs = Vec::new();
+        while let Some((_, after)) = rest.split_once("<atem:parameter name=\"") {
+            let Some((key, after)) = after.split_once("\">") else { break };
+            let Some((value, after)) = after.split_once("</atem:parameter>") else { break };
+            rest = after;
+            let key = real_name(key);
+            let kind = form.and_then(|form| form.get(key.as_str())).map(|form| form.text_of("type")).unwrap_or("");
+            // Only what is meant to be a text stays one. Without a kind, it is what it looks like.
+            let value = if kind == "string" { Json::Text(value.to_string()) } else { Json::read(value).unwrap_or(Json::Text(value.to_string())) };
+            pairs.push((key, value));
+        }
+        Piece::Call(name, Json::Map(pairs).written())
+    }
+}
