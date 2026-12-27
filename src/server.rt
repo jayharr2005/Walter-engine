@@ -1,12 +1,12 @@
 //! Stays running and answers requests in the common "chat completions" form, one at a time.
 use crate::chat::{self, Answer, Piece, Signs, Talk};
-use crate::chip::{self, Thinker};
+use crate::chip::{self, Aside, Thinker};
 use crate::guess::agreed;
 use crate::json::{Json, quote};
 use crate::talk::{self, Dice, Way};
 use crate::words::Words;
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -39,6 +39,13 @@ struct Job {
     wants_count: bool,
     model: String,
     line: Arc<Line>,
+    /// Whether its answer was begun before, and given up for a talk that goes first.
+    is_begun: bool,
+}
+
+impl Job {
+    /// Work on the side comes without tools. Talks with tools have a person waiting, and go first.
+    fn is_aside(&self) -> bool { self.talk.tools.is_empty() }
 }
 
 const MOST_GUESTS: usize = 64;
@@ -46,10 +53,23 @@ const MOST_HEAD: usize = 1 << 16;
 const MOST_BODY: usize = 1 << 24;
 /// Callers may hang up on a server that says nothing for a while, and reading a long talk takes longer than that.
 const QUIET: Duration = Duration::from_secs(10);
+/// How long work on the side waits for the talk in mind to go on.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// shortcut: a talk that takes more bytes than this isn't set aside, and is read again after work on the side. Keep it on disk when talks get that long.
+const SPARE: usize = 3 << 30;
 
 impl Desk {
     pub fn new(words: Words, signs: Signs, effort: &str, room: usize, key: Option<String>) -> Desk {
         Desk { words, signs, effort: effort.to_string(), room, key, jobs: Mutex::new(VecDeque::new()), bell: Condvar::new(), guests: AtomicUsize::new(0) }
+    }
+
+    fn is_talk_waiting(&self) -> bool { self.jobs.lock().unwrap().iter().any(|job| !job.is_aside()) }
+
+    /// The next job: the talk that came first, or else the work on the side that came first.
+    fn next(&self) -> Option<Job> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let first = jobs.iter().position(|job| !job.is_aside()).unwrap_or(0);
+        jobs.remove(first)
     }
 }
 
@@ -199,6 +219,7 @@ fn welcome(stream: &mut TcpStream, desk: &Desk) -> Result<(), Refusal> {
         wants_count: request.get("stream_options").map(|options| options.is_true("include_usage")).unwrap_or(false),
         model: match request.text_of("model") { "" => "glimmer".to_string(), model => model.to_string() },
         line: line.clone(),
+        is_begun: false,
     };
     {
         let mut jobs = desk.jobs.lock().unwrap();
@@ -218,6 +239,7 @@ fn pass_on(stream: &mut TcpStream, line: &Line, streams: bool) {
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", kind);
     let mut is_well = stream.write_all(head.as_bytes()).is_ok();
     let mut last = Instant::now();
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
     while is_well {
         let (bytes, is_over) = {
             let mut ready = line.ready.lock().unwrap();
@@ -233,8 +255,11 @@ fn pass_on(stream: &mut TcpStream, line: &Line, streams: bool) {
             is_well = stream.write_all(if streams { b": still here\n\n" as &[u8] } else { b" " }).is_ok();
             last = Instant::now();
         } else {
-            // shortcut: looks 50 times a second, which is far more often than there is a new word
-            std::thread::sleep(Duration::from_millis(20));
+            // Nothing more is asked on this line, so the only news from the caller is that it hung up. Waits 20 ms for that.
+            is_well = match stream.read(&mut [0u8; 64]) {
+                Ok(count) => count > 0,
+                Err(problem) => matches!(problem.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted),
+            };
         }
     }
     line.is_gone.store(true, Ordering::Relaxed);
@@ -251,10 +276,11 @@ impl Shelf {
     fn path(&self, i: usize) -> String { format!("{}/{}.mind", self.folder, i) }
 
     /// Gets the talk's instructions in mind: what is there already, a saved reading, or by reading them now.
-    fn settle(&mut self, thinker: &mut Thinker, now: &[usize], talk: &Talk, line: &Line) -> Result<bool, String> {
+    fn settle(&mut self, thinker: &mut Thinker, now: &[usize], talk: &Talk, goes_on: &dyn Fn() -> bool) -> Result<bool, String> {
         // The last word has to be thought about again, for its scores.
         let last = talk.text.len() - 1;
         let shared = agreed(now, &talk.text).min(last);
+        let shared = if thinker.holds(shared) { shared } else { 0 };
         let (mut best, mut most, mut same) = (None, shared, None);
         if shared + WORTH <= talk.fixed {
             for i in 0..self.used.len() {
@@ -280,7 +306,7 @@ impl Shelf {
         if thinker.words + WORTH > talk.fixed {
             return Ok(true);
         }
-        if !talk::read(thinker, &talk.text, talk.fixed, &mut || line.is_open())? {
+        if !talk::read(thinker, &talk.text, talk.fixed, &mut || goes_on())? {
             return Ok(false);
         }
         // An older version of the same instructions makes room first.
@@ -301,21 +327,49 @@ impl Shelf {
     }
 }
 
-/// Answers the jobs in the order they came. Ends only when the graphics chip fails.
+/// Answers the jobs, talks before work on the side, and otherwise in the order they came. Ends only when the graphics chip fails.
 pub fn work(thinker: &mut Thinker, desk: &Desk, way: &Way, folder: &str) -> Result<(), String> {
     let mut shelf = Shelf { folder: folder.to_string(), used: [0; 4], turn: 0, known: 0 };
     let mut now: Vec<usize> = Vec::new();
+    // The latest talk, while there is work on the side.
+    let mut aside: Option<(Vec<usize>, Aside)> = None;
+    let mut is_talk = false;
     loop {
-        let job = {
-            let mut jobs = desk.jobs.lock().unwrap();
-            loop {
-                match jobs.pop_front() {
-                    Some(job) => break job,
-                    None => jobs = desk.bell.wait(jobs).unwrap(),
-                }
+        // The latest talk comes back as soon as the work on the side is done or gives way, so that it can go on at once.
+        let is_quiet = desk.jobs.lock().unwrap().is_empty();
+        if is_quiet || desk.is_talk_waiting() {
+            if let Some((words, kept)) = aside.take() {
+                thinker.put_back(&kept);
+                (now, is_talk) = (words, true);
             }
-        };
-        let done = if job.line.is_open() { answer(thinker, desk, &job, way, &mut shelf, &mut now) } else { Ok(()) };
+        }
+        {
+            let mut jobs = desk.jobs.lock().unwrap();
+            while jobs.is_empty() {
+                jobs = desk.bell.wait(jobs).unwrap();
+            }
+        }
+        if is_talk && !desk.is_talk_waiting() {
+            // shortcut: looks 20 times a second, which nobody notices in five seconds
+            let since = Instant::now();
+            while since.elapsed() < PATIENCE && !desk.is_talk_waiting() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let Some(mut job) = desk.next() else { continue };
+        if !job.line.is_open() {
+            continue;
+        }
+        if job.is_aside() && is_talk && thinker.weight() <= SPARE {
+            aside = Some((now.clone(), thinker.set_aside()));
+        }
+        is_talk = !job.is_aside();
+        let done = answer(thinker, desk, &job, way, &mut shelf, &mut now);
+        if let Ok(false) = done {
+            job.is_begun = true;
+            desk.jobs.lock().unwrap().push_front(job);
+            continue;
+        }
         if let Err(problem) = &done {
             let text = format!("{{\"error\": {{\"message\": {}, \"type\": \"server_error\"}}}}", quote(problem.as_str()));
             job.line.send((if job.streams { format!("data: {}\n\n", text) } else { text }).as_str());
@@ -324,33 +378,36 @@ pub fn work(thinker: &mut Thinker, desk: &Desk, way: &Way, folder: &str) -> Resu
         if done.is_err() {
             // Time for the caller to hear of it.
             std::thread::sleep(Duration::from_secs(1));
-            return done;
+            return done.map(|_| ());
         }
     }
 }
 
-fn answer(thinker: &mut Thinker, desk: &Desk, job: &Job, way: &Way, shelf: &mut Shelf, now: &mut Vec<usize>) -> Result<(), String> {
+/// Gives false if it gave way to a talk, and has to be answered again from the start.
+fn answer(thinker: &mut Thinker, desk: &Desk, job: &Job, way: &Way, shelf: &mut Shelf, now: &mut Vec<usize>) -> Result<bool, String> {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
     let (made, name) = (since.as_secs(), format!("{:x}", since.as_nanos()));
     let start = |kind: &str| format!("{{\"id\": \"chatcmpl-{}\", \"object\": \"{}\", \"created\": {}, \"model\": {}, \"choices\": [", name, kind, made, quote(job.model.as_str()));
     let event = |delta: &str, end: &str| job.line.send(format!("data: {}{{\"index\": 0, \"delta\": {}, \"finish_reason\": {}}}]}}\n\n", start("chat.completion.chunk"), delta, end).as_str());
-    if job.streams {
+    if job.streams && !job.is_begun {
         event("{\"role\": \"assistant\", \"content\": \"\"}", "null");
     }
+    let gives_way = || job.is_aside() && desk.is_talk_waiting();
+    let goes_on = || job.line.is_open() && !gives_way();
 
     let begin = Instant::now();
-    let settled = shelf.settle(thinker, now, &job.talk, &job.line);
+    let settled = shelf.settle(thinker, now, &job.talk, &goes_on);
     *now = job.talk.text[..thinker.words].to_vec();
     if !settled? {
-        return Ok(());
+        return Ok(!job.line.is_open());
     }
     let asked = job.talk.text.len();
     let known = shelf.known;
     let last_group = asked - 1 - (asked - 1 - thinker.words) % chip::MOST;
-    let is_read = talk::read(thinker, &job.talk.text, last_group, &mut || job.line.is_open());
+    let is_read = talk::read(thinker, &job.talk.text, last_group, &mut || goes_on());
     *now = job.talk.text[..thinker.words].to_vec();
     if !is_read? {
-        return Ok(());
+        return Ok(!job.line.is_open());
     }
     let settle_time = begin.elapsed().as_secs_f64();
 
@@ -389,11 +446,15 @@ fn answer(thinker: &mut Thinker, desk: &Desk, job: &Job, way: &Way, shelf: &mut 
             None => {}
         }
         is_ended = word == desk.signs.end;
-        !is_ended && job.line.is_open()
+        // What was sent can't be taken back, so an answer that is sent as it is made goes on.
+        !is_ended && job.line.is_open() && (job.streams || !gives_way())
     });
     *now = text;
     now.truncate(thinker.words);
     let tally = written?;
+    if !is_ended && !job.streams && tally.wrote < job.most && job.line.is_open() && gives_way() {
+        return Ok(false);
+    }
     // Nothing of what was said is in here, only how fast it went.
     println!("[{} words in mind, read the others in {:.1} s] {}", known, settle_time, tally.line());
 
@@ -405,7 +466,7 @@ fn answer(thinker: &mut Thinker, desk: &Desk, job: &Job, way: &Way, shelf: &mut 
             job.line.send(format!("data: {}], \"usage\": {}}}\n\n", start("chat.completion.chunk"), count).as_str());
         }
         job.line.send("data: [DONE]\n\n");
-        return Ok(());
+        return Ok(true);
     }
     let mut message = format!("{{\"role\": \"assistant\", \"content\": {}", if said.is_empty() && !calls.is_empty() { "null".to_string() } else { quote(said.as_str()) });
     if !thought.is_empty() {
@@ -423,5 +484,5 @@ fn answer(thinker: &mut Thinker, desk: &Desk, job: &Job, way: &Way, shelf: &mut 
     }
     message.push('}');
     job.line.send(format!("{}{{\"index\": 0, \"message\": {}, \"finish_reason\": {}}}], \"usage\": {}}}", start("chat.completion"), message, end, count).as_str());
-    Ok(())
+    Ok(true)
 }

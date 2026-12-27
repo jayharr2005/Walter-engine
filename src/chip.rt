@@ -88,6 +88,9 @@ impl<'g> Writer<'g> {
 
 struct Plan { words: usize, has_scores: bool, orders: Orders }
 
+/// A talk that it had in mind, for later.
+pub struct Aside { parts: Vec<Vec<u8>>, words: usize, reached: usize }
+
 pub struct Thinker<'a> {
     pub glimmer: &'a Glimmer,
     graphics: Graphics,
@@ -292,14 +295,17 @@ impl<'a> Thinker<'a> {
         Ok(aid.helper.pick(last, &w.scores.reals(words * s.words), &aid.hints.reals(words * aid.helper.rank), level))
     }
 
-    /// Forgets all but the first `words`. If the layers that keep only the latest words no longer have what they need for that,
-    /// it forgets everything.
+    /// Whether it can go back to its first `words`: the layers that keep only the latest words may no longer have what they need for that.
+    pub fn holds(&self, words: usize) -> bool {
+        words >= self.words || self.ring == 0 || self.reached - words < self.ring - self.glimmer.settings.window - MOST
+    }
+
+    /// Forgets all but the first `words`, or everything if it doesn't hold those.
     pub fn back_to(&mut self, words: usize) {
         if words >= self.words {
             return;
         }
-        let is_kept = self.ring == 0 || self.reached - words < self.ring - self.glimmer.settings.window - MOST;
-        self.words = if is_kept { words } else { 0 };
+        self.words = if self.holds(words) { words } else { 0 };
         if self.words == 0 {
             self.reached = 0;
         }
@@ -326,7 +332,7 @@ impl<'a> Thinker<'a> {
 
     /// The start of a saved file: what it was made with.
     fn heading(&self) -> Vec<u8> {
-        let mut heading = b"walter.rt mind 1".to_vec();
+        let mut heading = b"walter.rt mind 2".to_vec();
         heading.extend_from_slice(&self.glimmer.scores[..64]);
         if let Some(aid) = &self.aid {
             heading.extend_from_slice(&aid.helper.join[..64]);
@@ -345,7 +351,7 @@ impl<'a> Thinker<'a> {
         let part = format!("{}.part", path);
         let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(part.as_str()).map_err(failed)?;
         file.write_all(&self.heading()).map_err(failed)?;
-        for number in [words.len()].iter().chain(words) {
+        for number in [words.len(), self.reached].iter().chain(words) {
             file.write_all(&(*number as u32).to_le_bytes()).map_err(failed)?;
         }
         for (list, bytes) in self.mind(words.len()) {
@@ -355,13 +361,14 @@ impl<'a> Thinker<'a> {
     }
 
     /// A saved file, and the words it is of, if it was made with this model and helper and there is room for it.
-    fn open_saved(&self, path: &str) -> Option<(File, Vec<usize>)> {
+    fn open_saved(&self, path: &str) -> Option<(File, Vec<usize>, usize)> {
         let mut file = File::open(path).ok()?;
         let heading = self.heading();
-        let mut start = vec![0u8; heading.len() + 4];
+        let mut start = vec![0u8; heading.len() + 8];
         file.read_exact(&mut start).ok()?;
-        let count = start.split_off(heading.len());
-        let count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]) as usize;
+        let counts = start.split_off(heading.len());
+        let count = u32::from_le_bytes([counts[0], counts[1], counts[2], counts[3]]) as usize;
+        let reached = u32::from_le_bytes([counts[4], counts[5], counts[6], counts[7]]) as usize;
         if start != heading || count > self.room {
             return None;
         }
@@ -371,16 +378,16 @@ impl<'a> Thinker<'a> {
         for four in bytes.chunks_exact(4) {
             words.push(u32::from_le_bytes([four[0], four[1], four[2], four[3]]) as usize);
         }
-        Some((file, words))
+        Some((file, words, reached))
     }
 
     pub fn saved(&self, path: &str) -> Vec<usize> {
-        self.open_saved(path).map(|(_, words)| words).unwrap_or_default()
+        self.open_saved(path).map(|(_, words, _)| words).unwrap_or_default()
     }
 
     /// Brings back what was saved, as far as it is of the same words as these. `words` says how many that is.
     pub fn bring_back(&mut self, path: &str, words: &[usize]) -> Result<(), String> {
-        let Some((mut file, saved)) = self.open_saved(path) else { return Ok(()) };
+        let Some((mut file, saved, reached)) = self.open_saved(path) else { return Ok(()) };
         // Until all of it is back, it has nothing in mind.
         self.back_to(0);
         for (list, bytes) in self.mind(saved.len()) {
@@ -389,9 +396,29 @@ impl<'a> Thinker<'a> {
             list.fill(&part);
         }
         self.words = saved.len();
-        self.reached = saved.len();
+        self.reached = reached;
         self.back_to(agreed(&saved, words));
         Ok(())
+    }
+
+    /// How many bytes everything it has in mind takes.
+    pub fn weight(&self) -> usize { self.mind(self.words).iter().map(|(_, bytes)| *bytes).sum() }
+
+    /// Everything it has in mind, copied out, to be put back later.
+    pub fn set_aside(&self) -> Aside {
+        let mut parts = Vec::new();
+        for (list, bytes) in self.mind(self.words) {
+            parts.push(list.copy(bytes));
+        }
+        Aside { parts, words: self.words, reached: self.reached }
+    }
+
+    pub fn put_back(&mut self, aside: &Aside) {
+        for ((list, _), part) in self.mind(aside.words).iter().zip(&aside.parts) {
+            list.fill(part);
+        }
+        self.words = aside.words;
+        self.reached = aside.reached;
     }
 
     pub fn has_helper(&self) -> bool { self.aid.is_some() }
