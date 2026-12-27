@@ -1,0 +1,74 @@
+//! The graphics driver's own functions and forms (Vulkan). The driver is the system's; everything that calls it is ours.
+use std::ffi::c_void;
+
+pub type Handle = *mut c_void;
+pub type Next = *const c_void;
+
+macro_rules! form {
+    ($($name:ident { $($field:ident: $kind:ty),* })*) => {
+        $(#[repr(C)] #[derive(Copy, Clone)] pub struct $name { $(pub $field: $kind),* })*
+    };
+}
+
+form! {
+    AppInfo { kind: u32, next: Next, name: *const u8, version: u32, engine: *const u8, engine_version: u32, api: u32 }
+    InstanceInfo { kind: u32, next: Next, flags: u32, app: *const AppInfo, layers: u32, layer_names: Next, extensions: u32, extension_names: Next }
+    QueueInfo { kind: u32, next: Next, flags: u32, family: u32, count: u32, priorities: *const f32 }
+    DeviceInfo { kind: u32, next: Next, flags: u32, queues: u32, queue_infos: *const QueueInfo, layers: u32, layer_names: Next, extensions: u32, extension_names: Next, features: Next }
+    HalvesInfo { kind: u32, next: Next, halves: u32, bytes: u32 }
+    BufferInfo { kind: u32, next: Next, flags: u32, size: u64, usage: u32, sharing: u32, families: u32, family_list: Next }
+    Needs { size: u64, alignment: u64, kinds: u32 }
+    MemoryInfo { kind: u32, next: Next, size: u64, memory_kind: u32 }
+    ShaderInfo { kind: u32, next: Next, flags: u32, bytes: usize, code: *const u32 }
+    StageInfo { kind: u32, next: Next, flags: u32, stage: u32, shader: u64, name: *const u8, special: Next }
+    PipelineInfo { kind: u32, next: Next, flags: u32, stage: StageInfo, layout: u64, base: u64, base_index: i32 }
+    PushRange { stages: u32, offset: u32, size: u32 }
+    LayoutInfo { kind: u32, next: Next, flags: u32, sets: u32, set_layouts: *const u64, pushes: u32, push_ranges: *const PushRange }
+    Binding { binding: u32, kind: u32, count: u32, stages: u32, samplers: Next }
+    SetLayoutInfo { kind: u32, next: Next, flags: u32, count: u32, bindings: *const Binding }
+    PoolSize { kind: u32, count: u32 }
+    SetPoolInfo { kind: u32, next: Next, flags: u32, sets: u32, sizes: u32, size_list: *const PoolSize }
+    SetInfo { kind: u32, next: Next, pool: u64, count: u32, layouts: *const u64 }
+    BufferPart { buffer: u64, offset: u64, range: u64 }
+    WriteInfo { kind: u32, next: Next, set: u64, binding: u32, element: u32, count: u32, content: u32, images: Next, buffers: *const BufferPart, views: Next }
+    CommandPoolInfo { kind: u32, next: Next, flags: u32, family: u32 }
+    CommandInfo { kind: u32, next: Next, pool: u64, level: u32, count: u32 }
+    BeginInfo { kind: u32, next: Next, flags: u32, parent: Next }
+    Barrier { kind: u32, next: Next, from: u32, to: u32 }
+    SubmitInfo { kind: u32, next: Next, waits: u32, wait_list: Next, wait_stages: Next, commands: u32, command_list: *const Handle, signals: u32, signal_list: Next }
+}
+
+unsafe extern "C" {
+    pub fn vkCreateInstance(info: *const InstanceInfo, allocator: Next, instance: *mut Handle) -> i32;
+    pub fn vkDestroyInstance(instance: Handle, allocator: Next);
+    pub fn vkEnumeratePhysicalDevices(instance: Handle, count: *mut u32, devices: *mut Handle) -> i32;
+    pub fn vkGetPhysicalDeviceProperties(device: Handle, properties: *mut u64);
+    pub fn vkGetPhysicalDeviceMemoryProperties(device: Handle, properties: *mut u64);
+    pub fn vkGetPhysicalDeviceQueueFamilyProperties(device: Handle, count: *mut u32, families: *mut u32);
+    pub fn vkCreateDevice(chip: Handle, info: *const DeviceInfo, allocator: Next, device: *mut Handle) -> i32;
+    pub fn vkGetDeviceQueue(device: Handle, family: u32, index: u32, queue: *mut Handle);
+    pub fn vkCreateBuffer(device: Handle, info: *const BufferInfo, allocator: Next, buffer: *mut u64) -> i32;
+    pub fn vkGetBufferMemoryRequirements(device: Handle, buffer: u64, needs: *mut Needs);
+    pub fn vkAllocateMemory(device: Handle, info: *const MemoryInfo, allocator: Next, memory: *mut u64) -> i32;
+    pub fn vkBindBufferMemory(device: Handle, buffer: u64, memory: u64, offset: u64) -> i32;
+    pub fn vkMapMemory(device: Handle, memory: u64, offset: u64, size: u64, flags: u32, data: *mut *mut u32) -> i32;
+    pub fn vkCreateShaderModule(device: Handle, info: *const ShaderInfo, allocator: Next, shader: *mut u64) -> i32;
+    pub fn vkCreateDescriptorSetLayout(device: Handle, info: *const SetLayoutInfo, allocator: Next, layout: *mut u64) -> i32;
+    pub fn vkCreatePipelineLayout(device: Handle, info: *const LayoutInfo, allocator: Next, layout: *mut u64) -> i32;
+    pub fn vkCreateComputePipelines(device: Handle, cache: u64, count: u32, infos: *const PipelineInfo, allocator: Next, pipelines: *mut u64) -> i32;
+    pub fn vkCreateDescriptorPool(device: Handle, info: *const SetPoolInfo, allocator: Next, pool: *mut u64) -> i32;
+    pub fn vkAllocateDescriptorSets(device: Handle, info: *const SetInfo, sets: *mut u64) -> i32;
+    pub fn vkUpdateDescriptorSets(device: Handle, writes: u32, write_list: *const WriteInfo, copies: u32, copy_list: Next);
+    pub fn vkCreateCommandPool(device: Handle, info: *const CommandPoolInfo, allocator: Next, pool: *mut u64) -> i32;
+    pub fn vkAllocateCommandBuffers(device: Handle, info: *const CommandInfo, commands: *mut Handle) -> i32;
+    pub fn vkBeginCommandBuffer(commands: Handle, info: *const BeginInfo) -> i32;
+    pub fn vkCmdBindPipeline(commands: Handle, point: u32, pipeline: u64);
+    pub fn vkCmdBindDescriptorSets(commands: Handle, point: u32, layout: u64, first: u32, count: u32, sets: *const u64, offsets: u32, offset_list: *const u32);
+    pub fn vkCmdPushConstants(commands: Handle, layout: u64, stages: u32, offset: u32, size: u32, values: *const u32);
+    pub fn vkCmdDispatch(commands: Handle, x: u32, y: u32, z: u32);
+    pub fn vkCmdPipelineBarrier(commands: Handle, from: u32, to: u32, flags: u32, count: u32, barriers: *const Barrier, buffers: u32, buffer_list: Next, images: u32, image_list: Next);
+    pub fn vkEndCommandBuffer(commands: Handle) -> i32;
+    pub fn vkQueueSubmit(queue: Handle, count: u32, infos: *const SubmitInfo, fence: u64) -> i32;
+    pub fn vkQueueWaitIdle(queue: Handle) -> i32;
+    pub fn vkDestroyDevice(device: Handle, allocator: Next);
+}

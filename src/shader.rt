@@ -1,0 +1,962 @@
+//! Writes the programs that the graphics chip runs, in the chip's standard language (SPIR-V), one instruction at a time.
+//! 64 workers run each program together. `lane` is a worker's place among them, `group` which 64 they are.
+
+pub struct Program {
+    marks: Vec<u32>,
+    kinds: Vec<u32>,
+    places: Vec<u32>,
+    body: Vec<u32>,
+    known: Vec<(u32, u32, u32)>,
+    lists: Vec<(u32, u32, u32)>,
+    next: u32,
+    library: u32,
+    main: u32,
+    inputs: [u32; 2],
+    nothing: u32,
+    truth: u32,
+    pub whole: u32,
+    pub real: u32,
+    pub four: u32,
+    pub pair: u32,
+    half: u32,
+    halves_kind: u32,
+    work: u32,
+    to_my_whole: u32,
+    to_my_real: u32,
+    to_board: u32,
+    board: u32,
+    pub lane: u32,
+    pub group: u32,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+pub enum Form { Whole, Whole4, Real, Real4 }
+
+pub struct Loop { pub at: u32, my: u32, head: u32, after: u32, end: u32 }
+
+fn put(to: &mut Vec<u32>, op: u32, words: &[u32]) {
+    to.push(((words.len() as u32 + 1) << 16) | op);
+    to.extend_from_slice(words);
+}
+
+/// Text as the language stores it: four letters to a word, ended by zeros.
+fn letters(text: &str) -> Vec<u32> {
+    let bytes = text.as_bytes();
+    let mut words = vec![0u32; bytes.len() / 4 + 1];
+    for i in 0..bytes.len() {
+        words[i / 4] |= (bytes[i] as u32) << (i % 4 * 8);
+    }
+    words
+}
+
+impl Program {
+    /// `lists` are what the program shares with us, true for those that it only reads.
+    /// The board is 64 reals that a group's workers can all see.
+    pub fn new(lists: &[(Form, bool)]) -> Program {
+        Program::with_board(lists, 64)
+    }
+
+    /// The same with a board of another size.
+    pub fn with_board(lists: &[(Form, bool)], size: u32) -> Program {
+        let mut p = Program {
+            marks: Vec::new(), kinds: Vec::new(), places: Vec::new(), body: Vec::new(), known: Vec::new(), lists: Vec::new(),
+            next: 3, library: 1, main: 2, inputs: [0; 2], nothing: 0, truth: 0, whole: 0, real: 0, four: 0, pair: 0, half: 0, halves_kind: 0, work: 0,
+            to_my_whole: 0, to_my_real: 0, to_board: 0, board: 0, lane: 0, group: 0,
+        };
+        p.nothing = p.kind(19, &[]);
+        p.truth = p.kind(20, &[]);
+        p.whole = p.kind(21, &[32, 0]);
+        p.real = p.kind(22, &[32]);
+        p.pair = p.kind(23, &[p.real, 2]);
+        p.four = p.kind(23, &[p.real, 4]);
+        p.half = p.kind(22, &[16]);
+        p.halves_kind = p.kind(23, &[p.half, 2]);
+        let whole_four = p.kind(23, &[p.whole, 4]);
+        let three = p.kind(23, &[p.whole, 3]);
+        p.work = p.kind(33, &[p.nothing]);
+        p.to_my_whole = p.kind(32, &[7, p.whole]);
+        p.to_my_real = p.kind(32, &[7, p.real]);
+        let count = p.n(size);
+        let board = p.kind(28, &[p.real, count]);
+        let to_all = p.kind(32, &[4, board]);
+        p.to_board = p.kind(32, &[4, p.real]);
+        p.board = p.name();
+        put(&mut p.kinds, 59, &[to_all, p.board, 4]);
+        let (to_one, to_three) = (p.kind(32, &[1, p.whole]), p.kind(32, &[1, three]));
+        p.inputs = [p.name(), p.name()];
+        put(&mut p.kinds, 59, &[to_one, p.inputs[0], 1]);
+        put(&mut p.kinds, 59, &[to_three, p.inputs[1], 1]);
+        put(&mut p.marks, 71, &[p.inputs[0], 11, 29]);
+        put(&mut p.marks, 71, &[p.inputs[1], 11, 26]);
+        for (place, (form, is_read)) in lists.iter().enumerate() {
+            let (element, stride) = match form {
+                Form::Whole => (p.whole, 4),
+                Form::Whole4 => (whole_four, 16),
+                Form::Real => (p.real, 4),
+                Form::Real4 => (p.four, 16),
+            };
+            let all = p.kind(29, &[element]);
+            let form = p.kind(30, &[all]);
+            let pointer = p.kind(32, &[12, form]);
+            let to_one = p.kind(32, &[12, element]);
+            let id = p.name();
+            put(&mut p.kinds, 59, &[pointer, id, 12]);
+            put(&mut p.marks, 71, &[all, 6, stride]);
+            put(&mut p.marks, 72, &[form, 0, 35, 0]);
+            if *is_read {
+                put(&mut p.marks, 72, &[form, 0, 24]);
+            }
+            put(&mut p.marks, 71, &[form, 2]);
+            put(&mut p.marks, 71, &[id, 34, 0]);
+            put(&mut p.marks, 71, &[id, 33, place as u32]);
+            p.lists.push((id, to_one, element));
+        }
+        p.lane = p.step(61, p.whole, &[p.inputs[0]]);
+        let group = p.step(61, three, &[p.inputs[1]]);
+        p.group = p.part(p.whole, group, 0);
+        p
+    }
+
+    /// The finished program.
+    pub fn done(mut self) -> Vec<u32> {
+        self.act(253, &[]);
+        self.act(56, &[]);
+        let mut heads = Vec::new();
+        put(&mut heads, 17, &[1]);
+        put(&mut heads, 17, &[9]);
+        let mut words = vec![self.library];
+        words.extend_from_slice(&letters("GLSL.std.450"));
+        put(&mut heads, 11, &words);
+        put(&mut heads, 14, &[0, 1]);
+        let mut words = vec![5, self.main];
+        words.extend_from_slice(&letters("main"));
+        words.extend_from_slice(&self.inputs);
+        put(&mut heads, 15, &words);
+        put(&mut heads, 16, &[self.main, 17, 64, 1, 1]);
+        let mut start = Vec::new();
+        put(&mut start, 54, &[self.nothing, self.main, 0, self.work]);
+        put(&mut start, 248, &[self.next]);
+        let mut code = vec![0x07230203, 0x00010300, 0, self.next + 1, 0];
+        for part in [&heads, &self.marks, &self.kinds, &start, &self.places, &self.body] {
+            code.extend_from_slice(part);
+        }
+        code
+    }
+
+    fn name(&mut self) -> u32 {
+        self.next += 1;
+        self.next - 1
+    }
+
+    fn kind(&mut self, op: u32, words: &[u32]) -> u32 {
+        let id = self.name();
+        let mut all = vec![id];
+        all.extend_from_slice(words);
+        put(&mut self.kinds, op, &all);
+        id
+    }
+
+    fn fixed(&mut self, kind: u32, value: u32) -> u32 {
+        for (known_kind, known_value, id) in &self.known {
+            if *known_kind == kind && *known_value == value {
+                return *id;
+            }
+        }
+        let id = self.name();
+        put(&mut self.kinds, 43, &[kind, id, value]);
+        self.known.push((kind, value, id));
+        id
+    }
+
+    /// One step that makes a value.
+    fn step(&mut self, op: u32, kind: u32, from: &[u32]) -> u32 {
+        let id = self.name();
+        let mut all = vec![kind, id];
+        all.extend_from_slice(from);
+        put(&mut self.body, op, &all);
+        id
+    }
+
+    fn act(&mut self, op: u32, words: &[u32]) {
+        put(&mut self.body, op, words);
+    }
+
+    pub fn n(&mut self, value: u32) -> u32 { self.fixed(self.whole, value) }
+    pub fn r(&mut self, value: f32) -> u32 { self.fixed(self.real, value.to_bits()) }
+    pub fn add(&mut self, a: u32, b: u32) -> u32 { self.step(128, self.whole, &[a, b]) }
+    pub fn less(&mut self, a: u32, b: u32) -> u32 { self.step(130, self.whole, &[a, b]) }
+    pub fn times(&mut self, a: u32, b: u32) -> u32 { self.step(132, self.whole, &[a, b]) }
+    pub fn over(&mut self, a: u32, b: u32) -> u32 { self.step(134, self.whole, &[a, b]) }
+    pub fn rest(&mut self, a: u32, b: u32) -> u32 { self.step(137, self.whole, &[a, b]) }
+    pub fn both(&mut self, a: u32, b: u32) -> u32 { self.step(199, self.whole, &[a, b]) }
+    pub fn either(&mut self, a: u32, b: u32) -> u32 { self.step(197, self.whole, &[a, b]) }
+    pub fn right(&mut self, a: u32, by: u32) -> u32 { let by = self.n(by); self.step(194, self.whole, &[a, by]) }
+    pub fn left(&mut self, a: u32, by: u32) -> u32 { let by = self.n(by); self.step(196, self.whole, &[a, by]) }
+    pub fn radd(&mut self, a: u32, b: u32) -> u32 { self.step(129, self.real, &[a, b]) }
+    pub fn rless(&mut self, a: u32, b: u32) -> u32 { self.step(131, self.real, &[a, b]) }
+    pub fn rtimes(&mut self, a: u32, b: u32) -> u32 { self.step(133, self.real, &[a, b]) }
+    pub fn rover(&mut self, a: u32, b: u32) -> u32 { self.step(136, self.real, &[a, b]) }
+    pub fn dot(&mut self, a: u32, b: u32) -> u32 { self.step(148, self.real, &[a, b]) }
+    pub fn part(&mut self, kind: u32, of: u32, i: u32) -> u32 { self.step(81, kind, &[of, i]) }
+    /// a * i + b
+    pub fn spot(&mut self, a: u32, i: u32, b: u32) -> u32 {
+        let i = self.n(i);
+        let a = self.times(a, i);
+        self.add(a, b)
+    }
+    /// a + b * c, for reals.
+    pub fn more(&mut self, a: u32, b: u32, c: u32) -> u32 {
+        let c = self.rtimes(b, c);
+        self.radd(a, c)
+    }
+    /// The byte of a word, as a real.
+    pub fn byte(&mut self, word: u32, i: u32) -> u32 {
+        let (start, count) = (self.n(i * 8), self.n(8));
+        let byte = self.step(203, self.whole, &[word, start, count]);
+        self.step(112, self.real, &[byte])
+    }
+    /// The larger of two whole numbers.
+    pub fn most(&mut self, a: u32, b: u32) -> u32 { self.step(12, self.whole, &[self.library, 41, a, b]) }
+    pub fn least(&mut self, a: u32, b: u32) -> u32 { self.step(12, self.whole, &[self.library, 38, a, b]) }
+    pub fn to_real(&mut self, a: u32) -> u32 { self.step(112, self.real, &[a]) }
+    /// The real that these bits stand for.
+    pub fn as_real(&mut self, a: u32) -> u32 { self.step(124, self.real, &[a]) }
+    pub fn exp(&mut self, a: u32) -> u32 { self.step(12, self.real, &[self.library, 27, a]) }
+    /// One over the square root.
+    pub fn root_under(&mut self, a: u32) -> u32 { self.step(12, self.real, &[self.library, 32, a]) }
+    /// Two 16-bit numbers from the bits of a word. The chip works on both at once.
+    fn two(&mut self, a: u32) -> u32 { self.step(124, self.halves_kind, &[a]) }
+    fn two_less(&mut self, a: u32, b: u32) -> u32 { self.step(131, self.halves_kind, &[a, b]) }
+    fn two_times(&mut self, a: u32, b: u32) -> u32 { self.step(133, self.halves_kind, &[a, b]) }
+    /// a + b * c, for twos.
+    fn two_more(&mut self, a: u32, b: u32, c: u32) -> u32 { self.step(12, self.halves_kind, &[self.library, 50, b, c, a]) }
+    /// Both of a two added up, as a real.
+    fn two_total(&mut self, a: u32) -> u32 {
+        let (first, second) = (self.part(self.half, a, 0), self.part(self.half, a, 1));
+        let (first, second) = (self.step(115, self.real, &[first]), self.step(115, self.real, &[second]));
+        self.radd(first, second)
+    }
+    pub fn halves(&mut self, a: u32) -> u32 { self.step(12, self.pair, &[self.library, 62, a]) }
+
+    pub fn read(&mut self, list: usize, at: u32) -> u32 {
+        let (id, pointer, element) = self.lists[list];
+        let zero = self.n(0);
+        let at = self.step(65, pointer, &[id, zero, at]);
+        self.step(61, element, &[at])
+    }
+    pub fn write(&mut self, list: usize, at: u32, value: u32) {
+        let (id, pointer, _) = self.lists[list];
+        let zero = self.n(0);
+        let at = self.step(65, pointer, &[id, zero, at]);
+        self.act(62, &[at, value]);
+    }
+
+    /// Writes 32 reals as the tables' lists hold them, into the 16 words from `at`.
+    fn write_halves(&mut self, list: usize, at: u32, values: &[u32]) {
+        let shrink = self.r(1.0 / SHRINK);
+        for i in 0..16 {
+            let first = i / 2 * 4 + i % 2;
+            let (a, b) = (self.rtimes(values[first], shrink), self.rtimes(values[first + 2], shrink));
+            let word = self.pack(a, b);
+            let i = self.n(i as u32);
+            let at = self.add(at, i);
+            self.write(list, at, word);
+        }
+    }
+    fn pack(&mut self, a: u32, b: u32) -> u32 {
+        let both = self.step(80, self.pair, &[a, b]);
+        self.step(12, self.whole, &[self.library, 58, both])
+    }
+    /// The 32 reals that the 16 words from `at` stand for.
+    fn read_halves(&mut self, list: usize, at: u32) -> Vec<u32> {
+        let shrink = self.r(SHRINK);
+        let mut values = vec![0u32; 32];
+        for i in 0..16 {
+            let i_fixed = self.n(i as u32);
+            let at = self.add(at, i_fixed);
+            let word = self.read(list, at);
+            let both = self.halves(word);
+            for n in 0..2 {
+                let value = self.part(self.real, both, n);
+                values[i / 2 * 4 + i % 2 + n as usize * 2] = self.rtimes(value, shrink);
+            }
+        }
+        values
+    }
+
+    /// A worker's own place to keep a real in.
+    pub fn keep(&mut self, value: u32) -> u32 {
+        let id = self.name();
+        put(&mut self.places, 59, &[self.to_my_real, id, 7]);
+        self.act(62, &[id, value]);
+        id
+    }
+    pub fn set(&mut self, place: u32, value: u32) { self.act(62, &[place, value]); }
+    pub fn get(&mut self, place: u32) -> u32 { self.step(61, self.real, &[place]) }
+
+    pub fn show(&mut self, at: u32, value: u32) {
+        let at = self.step(65, self.to_board, &[self.board, at]);
+        self.act(62, &[at, value]);
+    }
+    pub fn look(&mut self, at: u32) -> u32 {
+        let at = self.step(65, self.to_board, &[self.board, at]);
+        self.step(61, self.real, &[at])
+    }
+    /// Waits until all 64 are here, with what they put on the board.
+    pub fn meet(&mut self) {
+        let (group, seen) = (self.n(2), self.n(0x108));
+        self.act(224, &[group, group, seen]);
+    }
+    /// Adds up all 64 workers' values.
+    pub fn total(&mut self, value: u32) -> u32 {
+        self.show(self.lane, value);
+        self.meet();
+        let mut sum = self.r(0.0);
+        for i in 0..64 {
+            let at = self.n(i);
+            let one = self.look(at);
+            sum = self.radd(sum, one);
+        }
+        self.meet();
+        sum
+    }
+
+    /// Repeats what follows for `at` from `from` until it reaches `to`.
+    pub fn repeat(&mut self, from: u32, to: u32) -> Loop {
+        let my = self.name();
+        put(&mut self.places, 59, &[self.to_my_whole, my, 7]);
+        self.act(62, &[my, from]);
+        let (head, test, inside, after, end) = (self.name(), self.name(), self.name(), self.name(), self.name());
+        self.act(249, &[head]);
+        self.act(248, &[head]);
+        self.act(246, &[end, after, 0]);
+        self.act(249, &[test]);
+        self.act(248, &[test]);
+        let at = self.step(61, self.whole, &[my]);
+        let more = self.step(176, self.truth, &[at, to]);
+        self.act(250, &[more, inside, end]);
+        self.act(248, &[inside]);
+        Loop { at, my, head, after, end }
+    }
+    pub fn again(&mut self, l: Loop) {
+        self.act(249, &[l.after]);
+        self.act(248, &[l.after]);
+        let one = self.n(1);
+        let at = self.add(l.at, one);
+        self.act(62, &[l.my, at]);
+        self.act(249, &[l.head]);
+        self.act(248, &[l.end]);
+    }
+
+    /// Does what follows only if a < b, until `fi`.
+    pub fn if_below(&mut self, a: u32, b: u32) -> u32 {
+        let (inside, end) = (self.name(), self.name());
+        let is_below = self.step(176, self.truth, &[a, b]);
+        self.act(247, &[end, 0]);
+        self.act(250, &[is_below, inside, end]);
+        self.act(248, &[inside]);
+        end
+    }
+    pub fn fi(&mut self, end: u32) {
+        self.act(249, &[end]);
+        self.act(248, &[end]);
+    }
+
+    /// 1 / (1 + e^-a)
+    fn gate(&mut self, a: u32) -> u32 {
+        let (zero, one) = (self.r(0.0), self.r(1.0));
+        let a = self.rless(zero, a);
+        let a = self.exp(a);
+        let a = self.radd(one, a);
+        self.rover(one, a)
+    }
+}
+
+use Form::{Real, Real4, Whole, Whole4};
+
+/// Lists for the tables hold 16-bit numbers this much smaller than they are, so that adding them up can't pass the largest there is.
+pub const SHRINK: f32 = 16.0;
+
+/// One table of 4-bit numbers times `words` lists at once. Each number is unpacked once and used for them all.
+/// The lists' numbers are 16 bits, two to a word: of every four, the first and third, then the second and fourth.
+/// That is how the 4-bit numbers fall when a word of them is taken apart.
+/// Lists: 0 the table, as `graphics::spread` lays it out, 1 the lists, 2 their sums by 32, 3 the answers.
+pub fn multiply(words: u32, columns: u32, rows: u32) -> Vec<u32> {
+    let mut p = Program::new(&[(Whole4, true), (Whole4, true), (Real, true), (Real, false)]);
+    let blocks = columns / 256;
+    let zero = p.r(0.0);
+    let mut totals = Vec::new();
+    for _ in 0..words {
+        totals.push(p.keep(zero));
+    }
+    // 1024 + n as a 16-bit number is 0x6400 + n in bits.
+    let (nibbles, base) = (p.n(0x000f000f), p.n(0x64006400));
+    let thousand = p.two(base);
+    let start = p.spot(p.group, blocks * 576, p.lane);
+    let (from, to) = (p.n(0), p.n(blocks));
+    let block = p.repeat(from, to);
+    let from = p.spot(block.at, 576, start);
+    let first = p.read(0, from);
+    let mut head = [0u32; 4];
+    for i in 0..4 {
+        head[i] = p.part(p.whole, first, i as u32);
+    }
+    let sizes = p.halves(head[0]);
+    let (scale, low) = (p.part(p.real, sizes, 0), p.part(p.real, sizes, 1));
+    let shrink = p.r(SHRINK);
+    let scale = p.rtimes(scale, shrink);
+    // The eight parts' scales and lows are 6-bit numbers, packed in three words.
+    let (six, two, nibble) = (p.n(0x3f3f3f3f), p.n(0x03030303), p.n(0x0f0f0f0f));
+    let first = [p.both(head[1], six), p.both(head[2], six)];
+    let mut tops = [0u32; 2];
+    for i in 0..2 {
+        let top = p.right(head[i + 1], 6);
+        let top = p.both(top, two);
+        tops[i] = p.left(top, 4);
+    }
+    let bottom = p.both(head[3], nibble);
+    let scales = [first[0], p.either(bottom, tops[0])];
+    let bottom = p.right(head[3], 4);
+    let bottom = p.both(bottom, nibble);
+    let lows = [first[1], p.either(bottom, tops[1])];
+    let mut fours = [0u32; 2];
+    for part in 0..8u32 {
+        // Loaded only when their turn comes: the fewer numbers a worker holds, the more workers the chip keeps busy.
+        if part % 2 == 0 {
+            for i in 0..2 {
+                let offset = p.n((1 + part + i) * 64);
+                let at = p.add(from, offset);
+                fours[i as usize] = p.read(0, at);
+            }
+        }
+        let mut numbers = Vec::new();
+        for w in 0..8u32 {
+            let word = p.part(p.whole, fours[w as usize / 4], w % 4);
+            for odd in 0..2 {
+                let shift = part % 2 * 4 + odd * 8;
+                let bits = if shift == 0 { word } else { p.right(word, shift) };
+                let bits = p.both(bits, nibbles);
+                let bits = p.either(bits, base);
+                let two = p.two(bits);
+                numbers.push(p.two_less(two, thousand));
+            }
+        }
+        let (up, down) = (p.byte(scales[part as usize / 4], part % 4), p.byte(lows[part as usize / 4], part % 4));
+        let (up, down) = (p.rtimes(up, scale), p.rtimes(down, low));
+        // One word at a time, so that the chip never has to hold more than one word's part of its list.
+        for n in 0..words {
+            let mut found = zero;
+            for i in 0..4 {
+                let offset = p.n(n * columns / 8 + part * 4 + i);
+                let at = p.spot(block.at, 32, offset);
+                let values = p.read(1, at);
+                for v in 0..4 {
+                    let value = p.part(p.whole, values, v);
+                    let value = p.two(value);
+                    let number = numbers[(i * 4 + v) as usize];
+                    found = if i + v == 0 { p.two_times(number, value) } else { p.two_more(found, number, value) };
+                }
+            }
+            let offset = p.n(n * columns / 32 + part);
+            let at = p.spot(block.at, 8, offset);
+            let sum = p.read(2, at);
+            let found = p.two_total(found);
+            let found = p.rtimes(up, found);
+            let less = p.rtimes(down, sum);
+            let change = p.rless(found, less);
+            let total = p.get(totals[n as usize]);
+            let total = p.radd(total, change);
+            p.set(totals[n as usize], total);
+        }
+    }
+    p.again(block);
+    let row = p.spot(p.group, 64, p.lane);
+    for n in 0..words {
+        let first = p.n(n * rows);
+        let at = p.add(first, row);
+        let total = p.get(totals[n as usize]);
+        p.write(3, at, total);
+    }
+    p.done()
+}
+
+/// Readies each word's heads: brings each to size one, scales it, and turns it by where its word is.
+/// Lists: 0 the heads, 1 the scales, 2 the turns, 3 how many words came before, 4 the answer.
+/// A pair's two numbers are beside each other, or half a head apart if `is_apart`.
+/// If they are to be kept, the answer goes to its word's place, and 5 the values go along into 6.
+pub fn heads(heads: u32, size: u32, extra: f32, is_near: bool, is_kept: bool, is_apart: bool) -> Vec<u32> {
+    let mut p = Program::new(&[(Real, true), (Real, true), (Real, true), (Whole, true), (Real, false), (Real, true), (Real, false)]);
+    let one = p.n(1);
+    let head = p.spot_of_head(size);
+    let turn = p.left(p.lane, 1);
+    let (place, apart) = if is_apart { (p.lane, p.n(size / 2)) } else { (turn, one) };
+    let next_place = p.add(place, apart);
+    let (start, next) = (p.add(head, place), p.add(head, next_place));
+    let (a, b) = (p.read(0, start), p.read(0, next));
+    let squares = p.rtimes(a, a);
+    let squares = p.more(squares, b, b);
+    let sum = p.total(squares);
+    let (count, extra) = (p.r(1.0 / size as f32), p.r(extra));
+    let mean = p.rtimes(sum, count);
+    let mean = p.radd(mean, extra);
+    let scale = p.root_under(mean);
+    let (by_a, by_b) = (p.read(1, place), p.read(1, next_place));
+    let (a, b) = (p.rtimes(a, scale), p.rtimes(b, scale));
+    let (mut a, mut b) = (p.rtimes(a, by_a), p.rtimes(b, by_b));
+    let heads_each = p.n(heads);
+    let word = p.over(p.group, heads_each);
+    let zero = p.n(0);
+    let before = p.read(3, zero);
+    let here = p.add(before, word);
+    if is_near {
+        let at = p.spot(here, size, turn);
+        let at_next = p.add(at, one);
+        let (cos, sin) = (p.read(2, at), p.read(2, at_next));
+        let (ac, bs) = (p.rtimes(a, cos), p.rtimes(b, sin));
+        let (as_, bc) = (p.rtimes(a, sin), p.rtimes(b, cos));
+        a = p.rless(ac, bs);
+        b = p.radd(as_, bc);
+    }
+    if is_kept {
+        let at = p.spot(before, heads * size, start);
+        let at_next = p.add(at, apart);
+        p.write(4, at, a);
+        p.write(4, at_next, b);
+        let (a, b) = (p.read(5, start), p.read(5, next));
+        p.write(6, at, a);
+        p.write(6, at_next, b);
+    } else {
+        p.write(4, start, a);
+        p.write(4, next, b);
+    }
+    p.done()
+}
+
+/// Each head weighs the words so far by how well their keys fit what it asks, mixes their values, and passes on what its gate lets through.
+/// A group works for all the heads that share a keeper, so that the keeper's long memory is read once for them all.
+/// If `block` isn't 0, that many words all see each other, later ones too, and there are no gates.
+/// Lists: 0 the heads that ask, 1 keys, 2 values, 3 gates, 4 how many words came before, 5 the answer, 6 its sums by 32.
+pub fn recall(heads: u32, keepers: u32, size: u32, window: u32, block: u32) -> Vec<u32> {
+    let sharing = heads / keepers;
+    let lists = [(Real4, true), (Real4, true), (Real, true), (Real, true), (Whole, true), (Whole, false), (Real, false)];
+    let mut p = Program::with_board(&lists, sharing * 64);
+    let (zero, one, two, none) = (p.n(0), p.n(1), p.n(2), p.r(0.0));
+    // Each worker makes the first and third, or the second and fourth, of four numbers, which share a word of the answer.
+    let pair_of = p.right(p.lane, 1);
+    let odd = p.both(p.lane, one);
+    let place = p.spot(pair_of, 4, odd);
+    let keepers_each = p.n(keepers);
+    let word = p.over(p.group, keepers_each);
+    let keeper = p.rest(p.group, keepers_each);
+    let first_head = p.spot(p.group, sharing, zero);
+    let before = p.read(4, zero);
+    let here = p.add(before, word);
+    let end = p.add(here, one);
+    let first = if window == 0 { zero } else {
+        let window = p.n(window);
+        let end = p.most(end, window);
+        p.less(end, window)
+    };
+    let last = if block == 0 { here } else {
+        let more = p.n(block - 1);
+        p.add(before, more)
+    };
+    let end = p.add(last, one);
+    let scale = p.r(1.0 / (size as f32).sqrt());
+    let mut totals = Vec::new();
+    for _ in 0..sharing {
+        totals.push([p.keep(none), p.keep(none), p.keep(none)]);
+    }
+    let from = p.right(first, 6);
+    let to = p.right(last, 6);
+    let to = p.add(to, one);
+    let batch = p.repeat(from, to);
+    let batch_start = p.left(batch.at, 6);
+    let earlier = p.add(batch_start, p.lane);
+    let (mut fits, mut weights) = (Vec::new(), Vec::new());
+    for _ in 0..sharing {
+        fits.push(p.keep(none));
+        weights.push(p.keep(none));
+    }
+    let is_after = p.if_below(earlier, end);
+    let up_to = p.add(earlier, one);
+    let is_within = p.if_below(first, up_to);
+    let key = p.spot(earlier, keepers, keeper);
+    let fours = p.n(size / 4);
+    let four = p.repeat(zero, fours);
+    let at = p.spot(key, size / 4, four.at);
+    let key = p.read(1, at);
+    for h in 0..sharing {
+        let offset = p.n(h * size / 4);
+        let at = p.spot(first_head, size / 4, four.at);
+        let at = p.add(at, offset);
+        let ask = p.read(0, at);
+        let part = p.dot(ask, key);
+        let fit = p.get(fits[h as usize]);
+        let fit = p.radd(fit, part);
+        p.set(fits[h as usize], fit);
+    }
+    p.again(four);
+    for h in 0..sharing as usize {
+        let fit = p.get(fits[h]);
+        let fit = p.rtimes(fit, scale);
+        let weight = p.exp(fit);
+        p.set(weights[h], weight);
+    }
+    p.fi(is_within);
+    p.fi(is_after);
+    for h in 0..sharing {
+        let weight = p.get(weights[h as usize]);
+        let offset = p.n(h * 64);
+        let at = p.add(offset, p.lane);
+        p.show(at, weight);
+    }
+    p.meet();
+    let all = p.n(64);
+    let each = p.repeat(zero, all);
+    let earlier = p.add(batch_start, each.at);
+    let value = p.spot(earlier, keepers, keeper);
+    let at = p.spot(value, size, place);
+    let at_next = p.add(at, two);
+    let pair = [p.read(2, at), p.read(2, at_next)];
+    for h in 0..sharing {
+        let offset = p.n(h * 64);
+        let at = p.add(offset, each.at);
+        let weight = p.look(at);
+        let [sum, a, b] = totals[h as usize];
+        for (total, value) in [(a, pair[0]), (b, pair[1])] {
+            let now = p.get(total);
+            let now = p.more(now, weight, value);
+            p.set(total, now);
+        }
+        let now = p.get(sum);
+        let now = p.radd(now, weight);
+        p.set(sum, now);
+    }
+    p.again(each);
+    p.meet();
+    p.again(batch);
+    let shrink = p.r(1.0 / SHRINK);
+    for h in 0..sharing {
+        let offset = p.n(h);
+        let head = p.add(first_head, offset);
+        let start = p.spot(head, size, place);
+        let next = p.add(start, two);
+        let [sum, a, b] = totals[h as usize];
+        let sum = p.get(sum);
+        let mut both = none;
+        let mut made = Vec::new();
+        for (total, at) in [(a, start), (b, next)] {
+            let value = p.get(total);
+            let value = p.rover(value, sum);
+            let value = if block > 0 { value } else {
+                let gate = p.read(3, at);
+                let gate = p.gate(gate);
+                p.rtimes(value, gate)
+            };
+            made.push(value);
+            both = p.radd(both, value);
+        }
+        let (first, second) = (p.rtimes(made[0], shrink), p.rtimes(made[1], shrink));
+        let word = p.pack(first, second);
+        let at = p.spot(head, size / 2, p.lane);
+        p.write(5, at, word);
+        let offset = p.n(h * 64);
+        let at = p.add(offset, p.lane);
+        p.show(at, both);
+    }
+    p.meet();
+    let sums = p.n(size / 32);
+    let is_adding = p.if_below(p.lane, sums);
+    for h in 0..sharing {
+        let mut sum = none;
+        for i in 0..16 {
+            let i = p.n(h * 64 + i);
+            let at = p.spot(p.lane, 16, i);
+            let one = p.look(at);
+            sum = p.radd(sum, one);
+        }
+        let offset = p.n(h);
+        let head = p.add(first_head, offset);
+        let at = p.spot(head, size / 32, p.lane);
+        p.write(6, at, sum);
+    }
+    p.fi(is_adding);
+    p.done()
+}
+
+#[derive(Copy, Clone, PartialEq)]
+pub enum Finding {
+    /// Brought to size one, with this added before dividing, and scaled.
+    Levelled(f32),
+    AsItIs,
+    /// It isn't added to the state, it is the state.
+    Alone,
+}
+
+/// Adds what was found to each word's state, and readies the state for the next step.
+/// Lists: 0 what was found, 1 the state, 2 what scales the finding, 3 what scales the state, 4 the ready list, 5 its sums by 32.
+pub fn settle(width: u32, finding: Finding, extra: f32) -> Vec<u32> {
+    let mut p = Program::new(&[(Real, true), (Real, false), (Real, true), (Real, true), (Whole, false), (Real, false)]);
+    let none = p.r(0.0);
+    let parts = width / 32;
+    let mean = p.r(1.0 / width as f32);
+    let mut scale = none;
+    let after = if let Finding::Levelled(after) = finding { after } else { 0.0 };
+    for round in 0..3 {
+        if round == 0 && after == 0.0 {
+            continue;
+        }
+        let sum = p.keep(none);
+        let (from, to) = (p.n(0), p.n(parts.div_ceil(64)));
+        let turn = p.repeat(from, to);
+        let part = p.spot(turn.at, 64, p.lane);
+        let end = p.n(parts);
+        let is_part = p.if_below(part, end);
+        let width_fixed = p.n(width);
+        let word = p.times(p.group, width_fixed);
+        let mut made = Vec::new();
+        for i in 0..32 {
+            let i = p.n(i);
+            let place = p.spot(part, 32, i);
+            let at = p.add(word, place);
+            let value = match round {
+                0 => p.read(0, at),
+                1 => {
+                    let found = p.read(0, at);
+                    let state = if finding == Finding::Alone { found } else {
+                        let state = p.read(1, at);
+                        if after == 0.0 { p.radd(state, found) } else {
+                            let by = p.read(2, place);
+                            let found = p.rtimes(found, scale);
+                            p.more(state, found, by)
+                        }
+                    };
+                    p.write(1, at, state);
+                    state
+                }
+                _ => {
+                    let (state, by) = (p.read(1, at), p.read(3, place));
+                    let state = p.rtimes(state, scale);
+                    let state = p.rtimes(state, by);
+                    made.push(state);
+                    state
+                }
+            };
+            let now = p.get(sum);
+            let now = if round == 2 { p.radd(now, value) } else { p.more(now, value, value) };
+            p.set(sum, now);
+        }
+        if round == 2 {
+            let at = p.spot(p.group, parts, part);
+            let words_at = p.left(at, 4);
+            p.write_halves(4, words_at, &made);
+            let now = p.get(sum);
+            p.write(5, at, now);
+            p.set(sum, none);
+        }
+        p.fi(is_part);
+        p.again(turn);
+        if round < 2 {
+            let mine = p.get(sum);
+            let sum = p.total(mine);
+            let size = p.rtimes(sum, mean);
+            let extra = p.r(if round == 0 { after } else { extra });
+            let size = p.radd(size, extra);
+            scale = p.root_under(size);
+        }
+    }
+    p.done()
+}
+
+/// Lets through what each number's gate allows. Lists: 0 the numbers, 1 the gates, 2 the answer, 3 its sums by 32.
+pub fn blend(count: u32) -> Vec<u32> {
+    let mut p = Program::new(&[(Real, true), (Real, true), (Whole, false), (Real, false)]);
+    let part = p.spot(p.group, 64, p.lane);
+    let end = p.n(count / 32);
+    let is_part = p.if_below(part, end);
+    let mut sum = p.r(0.0);
+    let mut made = Vec::new();
+    for i in 0..32 {
+        let i = p.n(i);
+        let at = p.spot(part, 32, i);
+        let (up, by) = (p.read(0, at), p.read(1, at));
+        let gate = p.gate(by);
+        let by = p.rtimes(by, gate);
+        let value = p.rtimes(up, by);
+        made.push(value);
+        sum = p.radd(sum, value);
+    }
+    let at = p.left(part, 4);
+    p.write_halves(2, at, &made);
+    p.write(3, part, sum);
+    p.fi(is_part);
+    p.done()
+}
+
+/// One table of 16-bit numbers times `words` lists at once.
+/// Lists: 0 the table, as `graphics::spread` lays it out, 1 the lists, 2 the answers.
+pub fn multiply_full(words: u32, columns: u32, rows: u32) -> Vec<u32> {
+    let mut p = Program::new(&[(Whole4, true), (Whole4, true), (Real, false)]);
+    let zero = p.r(0.0);
+    let mut totals = Vec::new();
+    for _ in 0..words {
+        totals.push(p.keep(zero));
+    }
+    let start = p.spot(p.group, columns * 8, p.lane);
+    let (from, to, high) = (p.n(0), p.n(columns / 64), p.n(0xffff0000));
+    let part = p.repeat(from, to);
+    let mut found = vec![zero; words as usize];
+    for i in 0..8 {
+        let at = p.n(i * 64);
+        let at = p.add(start, at);
+        let at = p.spot(part.at, 512, at);
+        let eight = p.read(0, at);
+        for half in 0..2 {
+            let mut numbers = Vec::new();
+            for w in 0..2 {
+                let two = p.part(p.whole, eight, half * 2 + w);
+                let first = p.left(two, 16);
+                let second = p.both(two, high);
+                numbers.push(p.as_real(first));
+                numbers.push(p.as_real(second));
+            }
+            for n in 0..words {
+                let offset = p.n(n * columns / 8 + i);
+                let at = p.spot(part.at, 8, offset);
+                let values = p.read(1, at);
+                for odd in 0..2 {
+                    let word = p.part(p.whole, values, half * 2 + odd);
+                    let both = p.halves(word);
+                    for v in 0..2 {
+                        let value = p.part(p.real, both, v);
+                        found[n as usize] = p.more(found[n as usize], numbers[(v * 2 + odd) as usize], value);
+                    }
+                }
+            }
+        }
+    }
+    for n in 0..words as usize {
+        let total = p.get(totals[n]);
+        let total = p.radd(total, found[n]);
+        p.set(totals[n], total);
+    }
+    p.again(part);
+    let row = p.spot(p.group, 64, p.lane);
+    let shrink = p.r(SHRINK);
+    for n in 0..words {
+        let first = p.n(n * rows);
+        let at = p.add(first, row);
+        let total = p.get(totals[n as usize]);
+        let total = p.rtimes(total, shrink);
+        p.write(2, at, total);
+    }
+    p.done()
+}
+
+/// Mixes each word with the one before it, `shared` numbers beside each other in the same amounts. `side` is 0 going in and 1 coming out.
+/// Going in, the words are as the tables' lists hold them, coming out they are reals.
+/// Lists: 0 the words, 1 the amounts, 2 the usual amounts, 3 the answer, 4 its sums by 32.
+pub fn neighbours(words: u32, width: u32, shared: u32, side: u32) -> Vec<u32> {
+    let form = if side == 0 { Whole } else { Real };
+    let mut p = Program::new(&[(form, true), (Real, true), (Real, true), (form, false), (Real, false)]);
+    let part = p.spot(p.group, 64, p.lane);
+    let end = p.n(words * width / 32);
+    let is_part = p.if_below(part, end);
+    let (parts, one) = (p.n(width / 32), p.n(1));
+    let (word, inside) = (p.over(part, parts), p.rest(part, parts));
+    // The first word has none before it.
+    let is_later = p.least(word, one);
+    let is_later = p.to_real(is_later);
+    let groups = width / shared;
+    let before = p.most(part, parts);
+    let before = p.less(before, parts);
+    let mut numbers = Vec::new();
+    for from in [part, before] {
+        if side == 0 {
+            let at = p.left(from, 4);
+            numbers.push(p.read_halves(0, at));
+        } else {
+            let mut values = Vec::new();
+            for i in 0..32 {
+                let i = p.n(i);
+                let at = p.spot(from, 32, i);
+                values.push(p.read(0, at));
+            }
+            numbers.push(values);
+        }
+    }
+    let mut made = Vec::new();
+    let mut sum = p.r(0.0);
+    let mut amounts = [0u32; 2];
+    for i in 0..32 {
+        if i % shared == 0 {
+            for tap in 0..2 {
+                let at = p.n((side * 2 + tap) * groups + i / shared);
+                let at = p.spot(word, groups * 4, at);
+                let at = p.spot(inside, 32 / shared, at);
+                amounts[tap as usize] = p.read(1, at);
+            }
+        }
+        let (mine, before) = (numbers[0][i as usize], numbers[1][i as usize]);
+        let i = p.n(i);
+        let before = p.rtimes(before, is_later);
+        let mut value = p.r(0.0);
+        for (tap, number) in [(0, mine), (1, before)] {
+            let usual = p.n((side * 2 + tap) * width);
+            let usual = p.add(usual, i);
+            let usual = p.spot(inside, 32, usual);
+            let usual = p.read(2, usual);
+            let amount = p.radd(amounts[tap as usize], usual);
+            value = p.more(value, amount, number);
+        }
+        if side == 0 { made.push(value) } else {
+            let at = p.spot(part, 32, i);
+            p.write(3, at, value);
+        }
+        sum = p.radd(sum, value);
+    }
+    if side == 0 {
+        let at = p.left(part, 4);
+        p.write_halves(3, at, &made);
+    }
+    p.write(4, part, sum);
+    p.fi(is_part);
+    p.done()
+}
+
+/// Puts each word's state beside what is there already, as part `part` of `parts`.
+/// Lists: 0 the states, 1 all of it, 2 its sums by 32.
+pub fn gather(words: u32, width: u32, part: u32, parts: u32) -> Vec<u32> {
+    let mut p = Program::new(&[(Real, true), (Whole, false), (Real, false)]);
+    let from = p.spot(p.group, 64, p.lane);
+    let end = p.n(words * width / 32);
+    let is_part = p.if_below(from, end);
+    let line = p.n(width / 32);
+    let (word, inside) = (p.over(from, line), p.rest(from, line));
+    let to = p.n(part * width / 32);
+    let to = p.add(to, inside);
+    let to = p.spot(word, parts * width / 32, to);
+    let mut sum = p.r(0.0);
+    let mut made = Vec::new();
+    for i in 0..32 {
+        let i = p.n(i);
+        let at = p.spot(from, 32, i);
+        let value = p.read(0, at);
+        made.push(value);
+        sum = p.radd(sum, value);
+    }
+    let at = p.left(to, 4);
+    p.write_halves(1, at, &made);
+    p.write(2, to, sum);
+    p.fi(is_part);
+    p.done()
+}
+
+impl Program {
+    /// Where this group's head starts.
+    fn spot_of_head(&mut self, size: u32) -> u32 {
+        let size = self.n(size);
+        self.times(self.group, size)
+    }
+}

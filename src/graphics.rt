@@ -1,0 +1,293 @@
+//! Thinking on a graphics chip.
+use crate::driver::*;
+use crate::processor;
+use crate::shader;
+use std::ptr::{null, null_mut};
+
+pub struct Chip {
+    instance: Handle,
+    chip: Handle,
+    pub name: String,
+    /// A pretend chip that really runs on the processor.
+    pub is_pretend: bool,
+}
+
+pub struct Graphics {
+    chip: Handle,
+    device: Handle,
+    queue: Handle,
+    family: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct Shared {
+    buffer: u64,
+    bytes: u64,
+    data: *mut u32,
+}
+
+fn check(code: i32, what: &str) -> Result<(), String> {
+    if code >= 0 { Ok(()) } else { Err(format!("the graphics driver couldn't {} (code {})", what, code)) }
+}
+
+/// The chips that the driver offers, real ones first.
+pub fn chips() -> Result<Vec<Chip>, String> {
+    let app = AppInfo { kind: 0, next: null(), name: null(), version: 0, engine: null(), engine_version: 0, api: (1 << 22) | (2 << 12) };
+    let info = InstanceInfo { kind: 1, next: null(), flags: 0, app: &app, layers: 0, layer_names: null(), extensions: 0, extension_names: null() };
+    let mut instance: Handle = null_mut();
+    check(unsafe { vkCreateInstance(&info, null(), &mut instance) }, "start")?;
+    let mut count = 8u32;
+    let mut devices: [Handle; 8] = [null_mut(); 8];
+    check(unsafe { vkEnumeratePhysicalDevices(instance, &mut count, devices.as_mut_ptr()) }, "list the chips")?;
+    let mut real = Vec::new();
+    let mut pretend = Vec::new();
+    for i in 0..count as usize {
+        // The driver fills 824 bytes: the sort of chip is at byte 16, and its name is the 256 from byte 20.
+        let mut facts = [0u64; 128];
+        unsafe { vkGetPhysicalDeviceProperties(devices[i], facts.as_mut_ptr()) };
+        let mut name = String::new();
+        for at in 20..276 {
+            let byte = (facts[at / 8] >> (at % 8 * 8)) as u8;
+            if byte == 0 {
+                break;
+            }
+            name.push(byte as char);
+        }
+        let is_pretend = facts[2] as u32 == 4;
+        let chip = Chip { instance, chip: devices[i], name, is_pretend };
+        if is_pretend { pretend.push(chip) } else { real.push(chip) }
+    }
+    for chip in pretend {
+        real.push(chip);
+    }
+    Ok(real)
+}
+
+impl Graphics {
+    pub fn start(chip: &Chip) -> Result<Graphics, String> {
+        let mut count = 16u32;
+        let mut families = [0u32; 96];
+        unsafe { vkGetPhysicalDeviceQueueFamilyProperties(chip.chip, &mut count, families.as_mut_ptr()) };
+        let mut family = count;
+        for i in 0..count {
+            // Six numbers for each family, the first of them what it can do. 2 is math.
+            if family == count && families[i as usize * 6] & 2 != 0 {
+                family = i;
+            }
+        }
+        if family == count {
+            return Err("the graphics chip can't do math".to_string());
+        }
+        let first = 1f32;
+        let queue_info = QueueInfo { kind: 2, next: null(), flags: 0, family, count: 1, priorities: &first };
+        // Math on 16-bit numbers, which the chip does two at a time.
+        let halves = HalvesInfo { kind: 1000082000, next: null(), halves: 1, bytes: 0 };
+        let info = DeviceInfo { kind: 3, next: &halves as *const HalvesInfo as Next, flags: 0, queues: 1, queue_infos: &queue_info, layers: 0, layer_names: null(), extensions: 0, extension_names: null(), features: null() };
+        let mut device: Handle = null_mut();
+        check(unsafe { vkCreateDevice(chip.chip, &info, null(), &mut device) }, "open the chip")?;
+        let mut queue: Handle = null_mut();
+        unsafe { vkGetDeviceQueue(device, family, 0, &mut queue) };
+        Ok(Graphics { chip: chip.chip, device, queue, family })
+    }
+
+    /// Memory that both we and the chip can use. Ask for `read_back` if we read what the chip wrote.
+    pub fn share(&self, bytes: u64, read_back: bool) -> Result<Shared, String> {
+        let info = BufferInfo { kind: 12, next: null(), flags: 0, size: bytes, usage: 0x20, sharing: 0, families: 0, family_list: null() };
+        let mut buffer = 0u64;
+        check(unsafe { vkCreateBuffer(self.device, &info, null(), &mut buffer) }, "make a list")?;
+        let mut needs = Needs { size: 0, alignment: 0, kinds: 0 };
+        unsafe { vkGetBufferMemoryRequirements(self.device, buffer, &mut needs) };
+        let mut facts = [0u64; 66];
+        unsafe { vkGetPhysicalDeviceMemoryProperties(self.chip, facts.as_mut_ptr()) };
+        let fact = |i: usize| (facts[i / 2] >> (i % 2 * 32)) as u32;
+        let mut best = (0u32, 32u32);
+        for i in 0..fact(0) {
+            let (can, heap) = (fact(1 + 2 * i as usize), fact(2 + 2 * i as usize) as usize);
+            // 2 and 4: we can use it with no extra steps. 8: fast for us to read.
+            if needs.kinds >> i & 1 == 1 && can & 6 == 6 && facts[33 + 2 * heap] >= needs.size {
+                let score = if (can & 8 != 0) == read_back { 2 } else { 1 };
+                if score > best.0 {
+                    best = (score, i);
+                }
+            }
+        }
+        if best.0 == 0 {
+            return Err("the graphics chip has no memory that fits".to_string());
+        }
+        let info = MemoryInfo { kind: 5, next: null(), size: needs.size, memory_kind: best.1 };
+        let mut memory = 0u64;
+        check(unsafe { vkAllocateMemory(self.device, &info, null(), &mut memory) }, "get memory")?;
+        check(unsafe { vkBindBufferMemory(self.device, buffer, memory, 0) }, "use its memory")?;
+        let mut data: *mut u32 = null_mut();
+        check(unsafe { vkMapMemory(self.device, memory, 0, needs.size, 0, &mut data) }, "share its memory")?;
+        Ok(Shared { buffer, bytes, data })
+    }
+
+    /// Readies a program that uses this many shared lists.
+    pub fn program(&self, code: &[u32], lists: u32) -> Result<Ready, String> {
+        let info = ShaderInfo { kind: 16, next: null(), flags: 0, bytes: code.len() * 4, code: code.as_ptr() };
+        let mut shader = 0u64;
+        check(unsafe { vkCreateShaderModule(self.device, &info, null(), &mut shader) }, "read our program")?;
+        let mut bindings = Vec::new();
+        for binding in 0..lists {
+            bindings.push(Binding { binding, kind: 7, count: 1, stages: 0x20, samplers: null() });
+        }
+        let info = SetLayoutInfo { kind: 32, next: null(), flags: 0, count: lists, bindings: bindings.as_ptr() };
+        let mut set_layout = 0u64;
+        check(unsafe { vkCreateDescriptorSetLayout(self.device, &info, null(), &mut set_layout) }, "plan the lists")?;
+        let info = LayoutInfo { kind: 30, next: null(), flags: 0, sets: 1, set_layouts: &set_layout, pushes: 0, push_ranges: null() };
+        let mut layout = 0u64;
+        check(unsafe { vkCreatePipelineLayout(self.device, &info, null(), &mut layout) }, "plan the program")?;
+        let main = [b'm', b'a', b'i', b'n', 0u8];
+        let stage = StageInfo { kind: 18, next: null(), flags: 0, stage: 0x20, shader, name: main.as_ptr(), special: null() };
+        let info = PipelineInfo { kind: 29, next: null(), flags: 0, stage, layout, base: 0, base_index: 0 };
+        let mut pipeline = 0u64;
+        check(unsafe { vkCreateComputePipelines(self.device, 0, 1, &info, null(), &mut pipeline) }, "prepare our program")?;
+        Ok(Ready { pipeline, layout, set_layout })
+    }
+
+    /// An empty set of orders, with room for this many programs.
+    pub fn orders(&self, most: u32) -> Result<Orders, String> {
+        let size = PoolSize { kind: 7, count: most * 8 };
+        let info = SetPoolInfo { kind: 33, next: null(), flags: 0, sets: most, sizes: 1, size_list: &size };
+        let mut sets = 0u64;
+        check(unsafe { vkCreateDescriptorPool(self.device, &info, null(), &mut sets) }, "make room for the lists")?;
+        let info = CommandPoolInfo { kind: 39, next: null(), flags: 0, family: self.family };
+        let mut pool = 0u64;
+        check(unsafe { vkCreateCommandPool(self.device, &info, null(), &mut pool) }, "make room for orders")?;
+        let info = CommandInfo { kind: 40, next: null(), pool, level: 0, count: 1 };
+        let mut commands: Handle = null_mut();
+        check(unsafe { vkAllocateCommandBuffers(self.device, &info, &mut commands) }, "make the orders")?;
+        let info = BeginInfo { kind: 42, next: null(), flags: 0, parent: null() };
+        check(unsafe { vkBeginCommandBuffer(commands, &info) }, "begin the orders")?;
+        Ok(Orders { device: self.device, queue: self.queue, commands, sets })
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Ready {
+    pipeline: u64,
+    layout: u64,
+    set_layout: u64,
+}
+
+pub struct Orders {
+    device: Handle,
+    queue: Handle,
+    commands: Handle,
+    sets: u64,
+}
+
+impl Orders {
+    /// Adds a program to the orders, for this many groups of 64 workers.
+    pub fn add(&self, program: Ready, lists: &[Shared], groups: u32) -> Result<(), String> {
+        let info = SetInfo { kind: 34, next: null(), pool: self.sets, count: 1, layouts: &program.set_layout };
+        let mut set = 0u64;
+        check(unsafe { vkAllocateDescriptorSets(self.device, &info, &mut set) }, "make the set of lists")?;
+        for (binding, shared) in lists.iter().enumerate() {
+            let part = BufferPart { buffer: shared.buffer, offset: 0, range: shared.bytes };
+            let write = WriteInfo { kind: 35, next: null(), set, binding: binding as u32, element: 0, count: 1, content: 7, images: null(), buffers: &part, views: null() };
+            unsafe { vkUpdateDescriptorSets(self.device, 1, &write, 0, null()) };
+        }
+        unsafe {
+            vkCmdBindPipeline(self.commands, 1, program.pipeline);
+            vkCmdBindDescriptorSets(self.commands, 1, program.layout, 0, 1, &set, 0, null());
+            vkCmdDispatch(self.commands, groups, 1, 1);
+        }
+        Ok(())
+    }
+
+    /// What comes after waits for what came before.
+    pub fn wait(&self) {
+        let done = Barrier { kind: 46, next: null(), from: 0x40, to: 0x60 };
+        unsafe { vkCmdPipelineBarrier(self.commands, 0x800, 0x800, 0, 1, &done, 0, null(), 0, null()) };
+    }
+
+    pub fn end(&self) -> Result<(), String> {
+        let done = Barrier { kind: 46, next: null(), from: 0x40, to: 0x2000 };
+        unsafe { vkCmdPipelineBarrier(self.commands, 0x800, 0x4000, 0, 1, &done, 0, null(), 0, null()) };
+        check(unsafe { vkEndCommandBuffer(self.commands) }, "end the orders")
+    }
+
+    pub fn run(&self) -> Result<(), String> {
+        let info = SubmitInfo { kind: 4, next: null(), waits: 0, wait_list: null(), wait_stages: null(), commands: 1, command_list: &self.commands, signals: 0, signal_list: null() };
+        check(unsafe { vkQueueSubmit(self.queue, 1, &info, 0) }, "start the work")?;
+        check(unsafe { vkQueueWaitIdle(self.queue) }, "finish the work")
+    }
+}
+
+/// Lays a table out so that 64 workers, each on its own row, read straight through memory together.
+/// For 64 rows at a time: the first 16 bytes of every row, then the next 16, and so on.
+pub fn spread(table: &'static [u8], row_bytes: usize, to: Shared) {
+    assert!(table.len() as u64 <= to.bytes && table.len() % (row_bytes * 64) == 0 && row_bytes % 16 == 0);
+    let groups = table.len() / (row_bytes * 64);
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let base = to.data as usize;
+            scope.spawn(move || {
+                let data = base as *mut u128;
+                for group in (worker..groups).step_by(4) {
+                    let rows = &table[group * row_bytes * 64..(group + 1) * row_bytes * 64];
+                    let mut out = group * row_bytes * 4;
+                    for part in 0..row_bytes / 16 {
+                        for row in 0..64 {
+                            let at = row * row_bytes + part * 16;
+                            let four = unsafe { (rows.as_ptr().add(at) as *const u128).read_unaligned() };
+                            unsafe { data.add(out).write(four) };
+                            out += 1;
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+impl Shared {
+    pub fn write(&self, words: &[u32]) {
+        assert!(words.len() as u64 * 4 <= self.bytes);
+        for i in 0..words.len() {
+            unsafe { self.data.add(i).write(words[i]) };
+        }
+    }
+
+    pub fn write_reals(&self, reals: &[f32]) {
+        assert!(reals.len() as u64 * 4 <= self.bytes);
+        for i in 0..reals.len() {
+            unsafe { self.data.add(i).write(reals[i].to_bits()) };
+        }
+    }
+
+    /// Writes a list for a table to be multiplied by, as `shader::multiply` takes it.
+    pub fn write_halves(&self, reals: &[f32]) {
+        assert!(reals.len() as u64 * 2 <= self.bytes && reals.len() % 4 == 0);
+        for (i, four) in reals.chunks_exact(4).enumerate() {
+            for n in 0..2 {
+                let (low, high) = (processor::to_half(four[n] / shader::SHRINK), processor::to_half(four[n + 2] / shader::SHRINK));
+                unsafe { self.data.add(i * 2 + n).write(low as u32 | (high as u32) << 16) };
+            }
+        }
+    }
+
+    /// Its first bytes, copied out. Slow for lists that weren't asked for with `read_back`.
+    pub fn copy(&self, count: usize) -> Vec<u8> {
+        assert!(count as u64 <= self.bytes);
+        let mut bytes = vec![0u8; count];
+        unsafe { std::ptr::copy_nonoverlapping(self.data as *const u8, bytes.as_mut_ptr(), count) };
+        bytes
+    }
+
+    pub fn fill(&self, bytes: &[u8]) {
+        assert!(bytes.len() as u64 <= self.bytes);
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data as *mut u8, bytes.len()) };
+    }
+
+    pub fn reals(&self, count: usize) -> Vec<f32> {
+        assert!(count as u64 * 4 <= self.bytes);
+        let mut reals = Vec::new();
+        for i in 0..count {
+            reals.push(f32::from_bits(unsafe { self.data.add(i).read() }));
+        }
+        reals
+    }
+}

@@ -1,0 +1,7 @@
+*.gguf
+*.mind
+*.mind.part
+*.jsonl
+*.log
+local.env
+CLAUDE.md

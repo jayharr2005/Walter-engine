@@ -1,0 +1,41 @@
+//! Guess and check: words that were written before may come again, and checking a group costs little more than writing one word.
+//! The first two were also written with proofs that they do what they say. Those aren't part of this build.
+
+/// How many guessed words to keep: up to the first that isn't the one the model picked.
+pub fn agreed(guess: &[usize], picked: &[usize]) -> usize {
+    let mut i = 0;
+    while i < guess.len() && i < picked.len() && guess[i] == picked[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Where the last `size` words appeared before, latest first: the words from there on are the guess.
+pub fn look_back(text: &[usize], size: usize) -> Option<usize> {
+    let mut s = text.len();
+    while s > size {
+        s -= 1;
+        if text[s - size..s] == text[text.len() - size..] {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// The highest scores' places, highest first.
+pub fn best(scores: &[f32], count: usize) -> Vec<usize> {
+    let mut best: Vec<usize> = Vec::new();
+    let mut least = f32::NEG_INFINITY;
+    for word in 0..scores.len() {
+        if scores[word] <= least {
+            continue;
+        }
+        let place = best.iter().position(|other| scores[*other] < scores[word]).unwrap_or(best.len());
+        best.insert(place, word);
+        best.truncate(count);
+        if best.len() == count {
+            least = scores[best[count - 1]];
+        }
+    }
+    best
+}

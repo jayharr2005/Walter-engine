@@ -1,0 +1,220 @@
+//! Text to the model's numbered words and back.
+use crate::model::{Fact, Model};
+use std::collections::HashMap;
+
+pub struct Words {
+    names: Vec<Vec<u8>>,
+    numbers: HashMap<Vec<u8>, usize>,
+    /// Which two pieces join first: the lower the sooner.
+    joins: HashMap<Vec<u8>, usize>,
+    is_special: Vec<bool>,
+}
+
+/// The word list writes each byte as a visible letter: itself if it is one, else the next free letter from 256 on.
+fn letter(byte: u8) -> char {
+    let is_shown = |b: u8| b >= 33 && b <= 126 || b >= 161 && b != 173;
+    if is_shown(byte) {
+        return byte as char;
+    }
+    let mut before = 0u32;
+    for b in 0..byte {
+        if !is_shown(b) {
+            before += 1;
+        }
+    }
+    char::from_u32(256 + before).unwrap_or(' ')
+}
+
+fn push(to: &mut Vec<u8>, letter: char) {
+    let mut room = [0u8; 4];
+    to.extend_from_slice(letter.encode_utf8(&mut room).as_bytes());
+}
+
+fn is_letter(c: char) -> bool { c.is_alphabetic() && !c.is_numeric() }
+fn is_break(c: char) -> bool { c == '\r' || c == '\n' }
+fn is_mark(c: char) -> bool { !c.is_whitespace() && !is_letter(c) && !c.is_numeric() }
+/// A letter that isn't small, and one that isn't a capital. Scripts with no capitals are both.
+fn is_high(c: char) -> bool { is_letter(c) && !c.is_lowercase() }
+fn is_low(c: char) -> bool { is_letter(c) && !c.is_uppercase() }
+
+/// Where a run of letters from `start` ends, breaking where a small letter is followed by a capital.
+fn letters_end(text: &[char], start: usize) -> Option<usize> {
+    let mut high = start;
+    while high < text.len() && is_high(text[high]) {
+        high += 1;
+    }
+    let mut low = high;
+    while low < text.len() && is_low(text[low]) {
+        low += 1;
+    }
+    let mut end = low;
+    if low == high {
+        while low > start && !is_low(text[low - 1]) {
+            low -= 1;
+        }
+        end = if low > start { low } else { high };
+    }
+    if end == start {
+        return None;
+    }
+    for ending in ["'re", "'ve", "'ll", "'s", "'t", "'m", "'d"] {
+        let mut at = end;
+        let mut fits = true;
+        for c in ending.chars() {
+            fits = fits && at < text.len() && text[at].to_ascii_lowercase() == c;
+            at += 1;
+        }
+        if fits {
+            return Some(at);
+        }
+    }
+    Some(end)
+}
+
+/// Where the piece that starts here ends: a word with the mark or space before it, up to three digits, marks, or spaces.
+// shortcut: accents written as their own characters count as marks, not letters; fix if text in such scripts matters
+fn piece_end(text: &[char], start: usize) -> usize {
+    let c = text[start];
+    if !is_letter(c) && !c.is_numeric() && !is_break(c) {
+        if let Some(end) = letters_end(text, start + 1) {
+            return end;
+        }
+    }
+    if let Some(end) = letters_end(text, start) {
+        return end;
+    }
+    let mut end = start;
+    if c.is_numeric() {
+        while end < text.len() && end < start + 3 && text[end].is_numeric() {
+            end += 1;
+        }
+        return end;
+    }
+    if c == ' ' && start + 1 < text.len() && is_mark(text[start + 1]) {
+        end += 1;
+    }
+    if is_mark(text[end]) {
+        while end < text.len() && is_mark(text[end]) {
+            end += 1;
+        }
+        while end < text.len() && (is_break(text[end]) || text[end] == '/') {
+            end += 1;
+        }
+        return end;
+    }
+    let mut last_break = 0;
+    while end < text.len() && text[end].is_whitespace() {
+        end += 1;
+        if is_break(text[end - 1]) {
+            last_break = end;
+        }
+    }
+    if last_break > 0 {
+        last_break
+    } else if end == text.len() || end == start + 1 {
+        end
+    } else {
+        end - 1
+    }
+}
+
+impl Words {
+    pub fn open(model: &Model) -> Result<Words, String> {
+        let (names, joined, kinds) = match (model.fact("tokenizer.ggml.tokens"), model.fact("tokenizer.ggml.merges"), model.fact("tokenizer.ggml.token_type")) {
+            (Some(Fact::Words(names)), Some(Fact::Words(joined)), Some(Fact::Numbers(kinds))) if kinds.len() == names.len() => (names, joined, kinds),
+            _ => return Err("the model file has no word list".to_string()),
+        };
+        let mut numbers = HashMap::new();
+        for (number, name) in names.iter().enumerate() {
+            numbers.insert(name.clone(), number);
+        }
+        let mut joins = HashMap::new();
+        for (order, pair) in joined.iter().enumerate() {
+            if !joins.contains_key(pair) {
+                joins.insert(pair.clone(), order);
+            }
+        }
+        let mut is_special = Vec::new();
+        for kind in kinds {
+            is_special.push(*kind == 3.0);
+        }
+        Ok(Words { names: names.clone(), numbers, joins, is_special })
+    }
+
+    /// One of the model's own signs, such as the end of a turn.
+    pub fn sign(&self, name: &str) -> Result<usize, String> {
+        match self.numbers.get(name.as_bytes()) {
+            Some(number) => Ok(*number),
+            None => Err(format!("the model has no {} sign", name)),
+        }
+    }
+
+    pub fn read(&self, text: &str) -> Result<Vec<usize>, String> {
+        let text: Vec<char> = text.chars().collect();
+        let mut found = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            let end = piece_end(&text, start).max(start + 1);
+            let mut piece = Vec::new();
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            for c in &text[start..end] {
+                let mut room = [0u8; 4];
+                for byte in c.encode_utf8(&mut room).as_bytes() {
+                    let mut part = Vec::new();
+                    push(&mut part, letter(*byte));
+                    piece.extend_from_slice(&part);
+                    parts.push(part);
+                }
+            }
+            start = end;
+            if let Some(number) = self.numbers.get(&piece) {
+                found.push(*number);
+                continue;
+            }
+            loop {
+                let mut best: Option<(usize, usize)> = None;
+                for i in 1..parts.len() {
+                    let mut pair = parts[i - 1].clone();
+                    pair.push(b' ');
+                    pair.extend_from_slice(&parts[i]);
+                    if let Some(order) = self.joins.get(&pair) {
+                        if best.map_or(true, |best| *order < best.0) {
+                            best = Some((*order, i));
+                        }
+                    }
+                }
+                let Some((_, i)) = best else { break };
+                let right = parts.remove(i);
+                parts[i - 1].extend_from_slice(&right);
+            }
+            for part in &parts {
+                found.push(*self.numbers.get(part).ok_or("the model has no word for part of the text".to_string())?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The bytes that a word stands for. Letters outside English can take several words.
+    pub fn bytes(&self, word: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if self.is_special[word] {
+            return bytes;
+        }
+        for c in String::from_utf8_lossy(&self.names[word]).chars() {
+            for byte in 0..=255u8 {
+                if letter(byte) == c {
+                    bytes.push(byte);
+                }
+            }
+        }
+        bytes
+    }
+
+    pub fn name(&self, word: usize) -> &[u8] {
+        &self.names[word]
+    }
+
+    pub fn count(&self) -> usize {
+        self.names.len()
+    }
+}

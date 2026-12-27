@@ -1,0 +1,153 @@
+//! Thinking on the processor. A block is 256 numbers in 144 bytes: a scale and a low (16 bits each), eight 6-bit scales and
+//! eight 6-bit lows for its parts of 32, then the 4-bit numbers. A number is worth scale * part's scale * it - low * part's low.
+use std::simd::StdFloat;
+use std::simd::prelude::*;
+use std::thread;
+
+pub const BLOCK: usize = 256;
+pub const BYTES: usize = 144;
+
+fn half(bits: u16) -> f32 {
+    let (sign, power, rest) = ((bits >> 15) as u32, (bits >> 10 & 31) as u32, (bits & 1023) as u32);
+    let size = match power {
+        0 => rest as f32 * f32::from_bits(0x33800000),
+        31 => f32::from_bits(0x7f800000 | rest << 13),
+        _ => f32::from_bits((power + 112) << 23 | rest << 13),
+    };
+    if sign == 1 { -size } else { size }
+}
+
+/// The nearest 16-bit number. Too large becomes endless, too small zero.
+pub fn to_half(number: f32) -> u16 {
+    let bits = number.to_bits();
+    let sign = (bits >> 16 & 0x8000) as u16;
+    let size = f32::from_bits(bits & 0x7fffffff);
+    if size >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    if size < 0.00006103515625 {
+        return sign | (size * 16777216.0 + 0.5) as u16;
+    }
+    let bits = size.to_bits() - (112 << 23);
+    let rest = bits & 0x1fff;
+    let up = rest > 0x1000 || rest == 0x1000 && bits >> 13 & 1 == 1;
+    sign | ((bits >> 13) + up as u32) as u16
+}
+
+/// Each part's scale and low.
+fn parts(block: &[u8]) -> ([f32; 8], [f32; 8]) {
+    let scale = half(block[0] as u16 | (block[1] as u16) << 8);
+    let low = half(block[2] as u16 | (block[3] as u16) << 8);
+    let packed = &block[4..16];
+    let (mut scales, mut lows) = ([0f32; 8], [0f32; 8]);
+    for i in 0..4 {
+        scales[i] = scale * (packed[i] & 63) as f32;
+        lows[i] = low * (packed[i + 4] & 63) as f32;
+        scales[i + 4] = scale * (packed[i + 8] & 15 | (packed[i] >> 6) << 4) as f32;
+        lows[i + 4] = low * (packed[i + 8] >> 4 | (packed[i + 4] >> 6) << 4) as f32;
+    }
+    (scales, lows)
+}
+
+/// The slow, simple way, which the fast ways have to agree with.
+pub fn multiply_simply(table: &[u8], columns: usize, list: &[f32], answer: &mut [f32]) {
+    let row_bytes = columns / BLOCK * BYTES;
+    for row in 0..answer.len() {
+        let mut total = 0f64;
+        for b in 0..columns / BLOCK {
+            let start = row * row_bytes + b * BYTES;
+            let block = &table[start..start + BYTES];
+            let (scales, lows) = parts(block);
+            for i in 0..BLOCK {
+                let byte = block[16 + i / 64 * 32 + i % 32];
+                let number = if i % 64 < 32 { byte & 15 } else { byte >> 4 };
+                total += (scales[i / 32] as f64 * number as f64 - lows[i / 32] as f64) * list[b * BLOCK + i] as f64;
+            }
+        }
+        answer[row] = total as f32;
+    }
+}
+
+/// The list's sums by 32, which all the rows share.
+pub fn sums(list: &[f32]) -> Vec<f32> {
+    let mut sums = Vec::new();
+    for part in list.chunks_exact(32) {
+        let mut sum = f32x8::splat(0.0);
+        for four in part.chunks_exact(8) {
+            sum += f32x8::from_slice(four);
+        }
+        sums.push(sum.reduce_sum());
+    }
+    sums
+}
+
+/// Small whole numbers as reals. Set below 2^23's top bits, a number adds itself to 2^23, which is then taken away.
+#[inline]
+fn reals(numbers: u8x8) -> f32x8 {
+    let bits = numbers.cast::<u32>() | u32x8::splat(0x4b000000);
+    let large = unsafe { std::mem::transmute::<u32x8, f32x8>(bits) };
+    large - f32x8::splat(8388608.0)
+}
+
+fn rows(table: &[u8], columns: usize, list: &[f32], sums: &[f32], answer: &mut [f32]) {
+    let row_bytes = columns / BLOCK * BYTES;
+    for (row, out) in table.chunks_exact(row_bytes).zip(answer.iter_mut()) {
+        let (mut up, mut down) = (f32x8::splat(0.0), f32x8::splat(0.0));
+        for ((block, values), part_sums) in row.chunks_exact(BYTES).zip(list.chunks_exact(BLOCK)).zip(sums.chunks_exact(8)) {
+            let (scales, lows) = parts(block);
+            down += f32x8::from_array(lows) * f32x8::from_slice(part_sums);
+            for chunk in 0..4 {
+                let bytes = u8x32::from_slice(&block[16 + chunk * 32..48 + chunk * 32]);
+                let (low, high) = (bytes & u8x32::splat(15), bytes >> u8x32::splat(4));
+                let values = &values[chunk * 64..chunk * 64 + 64];
+                let mut found = [f32x8::splat(0.0); 2];
+                found[0] = reals(low.extract::<0, 8>()) * f32x8::from_slice(&values[0..8]);
+                found[0] = reals(low.extract::<8, 8>()).mul_add(f32x8::from_slice(&values[8..16]), found[0]);
+                found[0] = reals(low.extract::<16, 8>()).mul_add(f32x8::from_slice(&values[16..24]), found[0]);
+                found[0] = reals(low.extract::<24, 8>()).mul_add(f32x8::from_slice(&values[24..32]), found[0]);
+                found[1] = reals(high.extract::<0, 8>()) * f32x8::from_slice(&values[32..40]);
+                found[1] = reals(high.extract::<8, 8>()).mul_add(f32x8::from_slice(&values[40..48]), found[1]);
+                found[1] = reals(high.extract::<16, 8>()).mul_add(f32x8::from_slice(&values[48..56]), found[1]);
+                found[1] = reals(high.extract::<24, 8>()).mul_add(f32x8::from_slice(&values[56..64]), found[1]);
+                up = found[0].mul_add(f32x8::splat(scales[chunk * 2]), up);
+                up = found[1].mul_add(f32x8::splat(scales[chunk * 2 + 1]), up);
+            }
+        }
+        *out = (up - down).reduce_sum();
+    }
+}
+
+pub fn multiply(table: &[u8], columns: usize, list: &[f32], answer: &mut [f32], workers: usize) {
+    let sums = sums(list);
+    let each = answer.len().div_ceil(workers);
+    let sums = &sums;
+    thread::scope(|scope| {
+        for (part, out) in table.chunks(each * (columns / BLOCK * BYTES)).zip(answer.chunks_mut(each)) {
+            scope.spawn(move || rows(part, columns, list, sums, out));
+        }
+    });
+}
+
+/// One row of a table, unpacked.
+pub fn row(table: &[u8], columns: usize, row: usize) -> Vec<f32> {
+    let row_bytes = columns / BLOCK * BYTES;
+    let mut numbers = Vec::new();
+    for block in table[row * row_bytes..(row + 1) * row_bytes].chunks_exact(BYTES) {
+        let (scales, lows) = parts(block);
+        for i in 0..BLOCK {
+            let byte = block[16 + i / 64 * 32 + i % 32];
+            let number = if i % 64 < 32 { byte & 15 } else { byte >> 4 };
+            numbers.push(scales[i / 32] * number as f32 - lows[i / 32]);
+        }
+    }
+    numbers
+}
+
+/// The two lists' products, added up.
+pub fn fit(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = f32x8::splat(0.0);
+    for (a, b) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        sum = f32x8::from_slice(a).mul_add(f32x8::from_slice(b), sum);
+    }
+    sum.reduce_sum()
+}

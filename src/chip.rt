@@ -1,0 +1,476 @@
+//! Glimmer's thinking on a graphics chip, a group of words at a time.
+use crate::glimmer::{AFTER, Glimmer, Settings, level, scaled};
+use crate::graphics::{Graphics, Orders, Ready, Shared, spread};
+use crate::helper::Helper;
+use crate::model::Mapped;
+use crate::processor;
+use crate::shader::{self, Finding};
+use std::fs::File;
+use std::io::Write;
+
+/// `is_full` if its numbers are 16 bits each and not 4.
+struct Table { shared: Shared, columns: usize, rows: usize, is_full: bool }
+
+struct Layer {
+    ask: Table, key: Table, value: Table, gate: Table, out: Table,
+    inner_gate: Table, inner_up: Table, inner_down: Table,
+    norm: Shared, after_norm: Shared, inner_norm: Shared, after_inner_norm: Shared, ask_norm: Shared, key_norm: Shared,
+    keys: Shared, values: Shared,
+    is_near: bool,
+}
+
+/// The lists that the programs hand to each other.
+struct Work {
+    before: Shared, state: Shared, input: Shared, sums: Shared,
+    ask: Shared, key: Shared, value: Shared, gate: Shared, turned: Shared,
+    mix: Shared, mix_sums: Shared, found: Shared,
+    up: Shared, inner_gate: Shared, inner: Shared, inner_sums: Shared, scores: Shared,
+}
+
+struct HelperLayer {
+    ask: Table, key: Table, value: Table, out: Table,
+    inner_gate: Table, inner_up: Table, inner_down: Table,
+    blend: Table, blend_base: Shared, inner_blend: Table, inner_blend_base: Shared,
+    norm: Shared, inner_norm: Shared, ask_norm: Shared, key_norm: Shared,
+    keys: Shared, values: Shared,
+}
+
+/// Glimmer's helper on the same chip.
+struct Aid<'a> {
+    helper: &'a Helper,
+    layers: Vec<HelperLayer>,
+    join: Table, join_norm: Shared, last_norm: Shared, hint: Table,
+    /// What Glimmer was thinking at the layers that the helper sees.
+    seen: Shared, seen_sums: Shared,
+    key: Shared, value: Shared, amounts: Shared, blended: Shared, blended_sums: Shared, hints: Shared,
+    plans: Vec<Plan>,
+}
+
+/// Writes the orders for groups of `words` words.
+struct Writer<'g> { graphics: &'g Graphics, orders: Orders, words: u32, made: Vec<(usize, usize, bool, Ready)> }
+
+impl<'g> Writer<'g> {
+    fn new(graphics: &'g Graphics, words: usize, most: usize) -> Result<Writer<'g>, String> {
+        Ok(Writer { graphics, orders: graphics.orders(most as u32)?, words: words as u32, made: Vec::new() })
+    }
+
+    fn multiply(&mut self, table: &Table, list: Shared, sums: Shared, answer: Shared) -> Result<(), String> {
+        let (columns, rows) = (table.columns as u32, table.rows as u32);
+        let ready = match self.made.iter().find(|one| one.0 == table.columns && one.1 == table.rows && one.2 == table.is_full) {
+            Some(one) => one.3,
+            None => {
+                let ready = if table.is_full {
+                    self.graphics.program(&shader::multiply_full(self.words, columns, rows), 3)?
+                } else {
+                    self.graphics.program(&shader::multiply(self.words, columns, rows), 4)?
+                };
+                self.made.push((table.columns, table.rows, table.is_full, ready));
+                ready
+            }
+        };
+        if table.is_full {
+            self.orders.add(ready, &[table.shared, list, answer], rows / 64)
+        } else {
+            self.orders.add(ready, &[table.shared, list, sums, answer], rows / 64)
+        }
+    }
+
+    /// Adds a program whose workers each take 32 numbers of every word's `width`, after all that came before.
+    fn then(&mut self, ready: Ready, lists: &[Shared], width: usize) -> Result<(), String> {
+        self.orders.wait();
+        self.orders.add(ready, lists, (self.words * width as u32 / 32).div_ceil(64))?;
+        self.orders.wait();
+        Ok(())
+    }
+}
+
+struct Plan { words: usize, has_scores: bool, orders: Orders }
+
+pub struct Thinker<'a> {
+    glimmer: &'a Glimmer,
+    graphics: Graphics,
+    layers: Vec<Layer>,
+    scores: Table,
+    last_norm: Shared,
+    turns: Shared,
+    work: Work,
+    plans: Vec<Plan>,
+    aid: Option<Aid<'a>>,
+    /// The most words it can keep in mind.
+    pub room: usize,
+    /// How many words it has in mind. Lower it to forget the latest ones.
+    pub words: usize,
+}
+
+/// The most words in a group.
+pub const MOST: usize = 16;
+
+impl Graphics {
+    fn table(&self, bytes: &'static [u8], columns: usize, rows: usize) -> Result<Table, String> {
+        let shared = self.share(bytes.len() as u64, false)?;
+        spread(bytes, bytes.len() / rows, shared);
+        Ok(Table { shared, columns, rows, is_full: bytes.len() == columns * rows * 2 })
+    }
+
+    fn list(&self, reals: &[f32]) -> Result<Shared, String> {
+        let shared = self.share(reals.len() as u64 * 4, false)?;
+        shared.write_reals(reals);
+        Ok(shared)
+    }
+
+    fn empty(&self, reals: usize) -> Result<Shared, String> {
+        self.share(reals as u64 * 4, false)
+    }
+}
+
+impl<'a> Thinker<'a> {
+    pub fn start(glimmer: &'a Glimmer, helper: Option<&'a Helper>, graphics: Graphics, room: usize) -> Result<Thinker<'a>, String> {
+        let s = &glimmer.settings;
+        let room = room.next_multiple_of(64);
+        let (all, kept) = (s.heads * s.size, s.keepers * s.size);
+        let g = &graphics;
+        let mut layers = Vec::new();
+        for layer in &glimmer.layers {
+            layers.push(Layer {
+                ask: g.table(layer.ask, s.width, all)?,
+                key: g.table(layer.key, s.width, kept)?,
+                value: g.table(layer.value, s.width, kept)?,
+                gate: g.table(layer.gate, s.width, all)?,
+                out: g.table(layer.out, all, s.width)?,
+                inner_gate: g.table(layer.inner_gate, s.width, s.inner)?,
+                inner_up: g.table(layer.inner_up, s.width, s.inner)?,
+                inner_down: g.table(layer.inner_down, s.inner, s.width)?,
+                norm: g.list(&layer.norm)?,
+                after_norm: g.list(&layer.after_norm)?,
+                inner_norm: g.list(&layer.inner_norm)?,
+                after_inner_norm: g.list(&layer.after_inner_norm)?,
+                ask_norm: g.list(&layer.ask_norm)?,
+                key_norm: g.list(&layer.key_norm)?,
+                keys: g.empty(room * kept)?,
+                values: g.empty(room * kept)?,
+                is_near: layer.is_near,
+            });
+        }
+        let mut turns = Vec::new();
+        for place in 0..room {
+            for pair in 0..s.size / 2 {
+                let (sin, cos) = glimmer.angle(place, pair).sin_cos();
+                turns.push(cos);
+                turns.push(sin);
+            }
+        }
+        let work = Work {
+            before: g.empty(1)?, state: g.empty(MOST * s.width)?, input: g.empty(MOST * s.width / 2)?, sums: g.empty(MOST * s.width / 32)?,
+            ask: g.empty(MOST * all)?, key: g.empty(MOST * kept)?, value: g.empty(MOST * kept)?, gate: g.empty(MOST * all)?, turned: g.empty(MOST * all)?,
+            mix: g.empty(MOST * all / 2)?, mix_sums: g.empty(MOST * all / 32)?, found: g.empty(MOST * s.width)?,
+            up: g.empty(MOST * s.inner)?, inner_gate: g.empty(MOST * s.inner)?, inner: g.empty(MOST * s.inner / 2)?, inner_sums: g.empty(MOST * s.inner / 32)?,
+            scores: g.share((MOST * s.words * 4) as u64, true)?,
+        };
+        let scores = g.table(glimmer.scores, s.width, s.words)?;
+        let (last_norm, turns) = (g.list(&glimmer.last_norm)?, g.list(&turns)?);
+        let aid = match helper {
+            Some(helper) => Some(Aid::start(helper, g, s, room)?),
+            None => None,
+        };
+        Ok(Thinker { glimmer, graphics, layers, scores, last_norm, turns, work, plans: Vec::new(), aid, room, words: 0 })
+    }
+
+    /// The orders for a group of this many words.
+    fn plan(&self, words: usize, has_scores: bool) -> Result<Plan, String> {
+        let s = &self.glimmer.settings;
+        let (g, w) = (&self.graphics, &self.work);
+        let n = words as u32;
+        let (heads, keepers, size) = (s.heads as u32, s.keepers as u32, s.size as u32);
+        let mut to = Writer::new(g, words, self.layers.len() * 16 + 64)?;
+        let mut place = Vec::new();
+        for is_near in [false, true] {
+            place.push((
+                g.program(&shader::heads(heads, size, s.before, is_near, false, false), 7)?,
+                g.program(&shader::heads(keepers, size, s.before, is_near, true, false), 7)?,
+                g.program(&shader::recall(heads, keepers, size, if is_near { s.window as u32 } else { 0 }, 0), 7)?,
+            ));
+        }
+        let settle = g.program(&shader::settle(s.width as u32, Finding::Levelled(AFTER), s.before), 6)?;
+        let blend = g.program(&shader::blend((words * s.inner) as u32), 4)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (ready_ask, ready_key, recall) = place[layer.is_near as usize];
+            let next_norm = if i + 1 < self.layers.len() { self.layers[i + 1].norm } else { self.last_norm };
+            to.multiply(&layer.ask, w.input, w.sums, w.ask)?;
+            to.multiply(&layer.key, w.input, w.sums, w.key)?;
+            to.multiply(&layer.value, w.input, w.sums, w.value)?;
+            to.multiply(&layer.gate, w.input, w.sums, w.gate)?;
+            to.orders.wait();
+            to.orders.add(ready_ask, &[w.ask, layer.ask_norm, self.turns, w.before, w.turned, w.ask, w.turned], n * heads)?;
+            to.orders.add(ready_key, &[w.key, layer.key_norm, self.turns, w.before, layer.keys, w.value, layer.values], n * keepers)?;
+            to.orders.wait();
+            to.orders.add(recall, &[w.turned, layer.keys, layer.values, w.gate, w.before, w.mix, w.mix_sums], n * keepers)?;
+            to.orders.wait();
+            to.multiply(&layer.out, w.mix, w.mix_sums, w.found)?;
+            to.orders.wait();
+            to.orders.add(settle, &[w.found, w.state, layer.after_norm, layer.inner_norm, w.input, w.sums], n)?;
+            to.orders.wait();
+            to.multiply(&layer.inner_up, w.input, w.sums, w.up)?;
+            to.multiply(&layer.inner_gate, w.input, w.sums, w.inner_gate)?;
+            to.orders.wait();
+            to.orders.add(blend, &[w.up, w.inner_gate, w.inner, w.inner_sums], (words * s.inner / 32).div_ceil(64) as u32)?;
+            to.orders.wait();
+            to.multiply(&layer.inner_down, w.inner, w.inner_sums, w.found)?;
+            to.orders.wait();
+            to.orders.add(settle, &[w.found, w.state, layer.after_inner_norm, next_norm, w.input, w.sums], n)?;
+            to.orders.wait();
+            if let Some(aid) = &self.aid {
+                if let Some(part) = aid.helper.seen.iter().position(|layer| *layer == i + 1) {
+                    let gather = g.program(&shader::gather(n, s.width as u32, part as u32, aid.helper.seen.len() as u32), 3)?;
+                    to.then(gather, &[w.state, aid.seen, aid.seen_sums], s.width)?;
+                }
+            }
+        }
+        if has_scores {
+            to.multiply(&self.scores, w.input, w.sums, w.scores)?;
+        }
+        if let Some(aid) = &self.aid {
+            aid.remember(&mut to, w, s, self.turns)?;
+        }
+        to.orders.end()?;
+        Ok(Plan { words, has_scores, orders: to.orders })
+    }
+
+    /// Readies the orders for groups of this many words, so that the first such group doesn't have to wait for it.
+    pub fn prepare(&mut self, words: usize, wants_scores: bool) -> Result<(), String> {
+        if !self.plans.iter().any(|plan| plan.words == words && plan.has_scores == wants_scores) {
+            let plan = self.plan(words, wants_scores)?;
+            self.plans.push(plan);
+        }
+        Ok(())
+    }
+
+    /// The helper's guess at the words after `last`, which Glimmer hasn't taken in yet: at most `count`, and only
+    /// as far as the chance that they are all right stays at `level` or above.
+    pub fn guess(&mut self, last: usize, count: usize, level: f32) -> Result<Vec<usize>, String> {
+        let s = &self.glimmer.settings;
+        let (g, w) = (&self.graphics, &self.work);
+        let Some(aid) = &mut self.aid else { return Ok(Vec::new()) };
+        let words = count + 1;
+        if words > MOST || self.words + words > self.room {
+            return Ok(Vec::new());
+        }
+        if !aid.plans.iter().any(|plan| plan.words == words) {
+            let plan = aid.plan(words, g, w, s, self.turns, &self.scores)?;
+            aid.plans.push(plan);
+        }
+        let (mut states, mut inputs) = (Vec::new(), Vec::new());
+        for i in 0..words {
+            let state = processor::row(self.glimmer.meanings, s.width, if i == 0 { last } else { aid.helper.blank });
+            inputs.extend_from_slice(&scaled(&state, s.before, &aid.helper.layers[0].norm));
+            states.extend_from_slice(&state);
+        }
+        w.before.write(&[self.words as u32]);
+        w.state.write_reals(&states);
+        w.input.write_halves(&inputs);
+        w.sums.write_reals(&processor::sums(&inputs));
+        for plan in &aid.plans {
+            if plan.words == words {
+                plan.orders.run()?;
+            }
+        }
+        Ok(aid.helper.pick(last, &w.scores.reals(words * s.words), &aid.hints.reals(words * aid.helper.rank), level))
+    }
+
+    /// Every list that holds what it has in mind, with how many bytes each word takes in it.
+    fn mind(&self) -> Vec<(Shared, usize)> {
+        let s = &self.glimmer.settings;
+        let mut lists = Vec::new();
+        for layer in &self.layers {
+            lists.push((layer.keys, s.keepers * s.size * 4));
+            lists.push((layer.values, s.keepers * s.size * 4));
+        }
+        if let Some(aid) = &self.aid {
+            for layer in &aid.layers {
+                lists.push((layer.keys, aid.helper.keepers * s.size * 4));
+                lists.push((layer.values, aid.helper.keepers * s.size * 4));
+            }
+        }
+        lists
+    }
+
+    /// The start of a saved file: what it was made with, and the words.
+    fn heading(&self, words: &[usize]) -> Vec<u8> {
+        let mut heading = b"walter.rt mind 1".to_vec();
+        heading.extend_from_slice(&self.glimmer.scores[..64]);
+        if let Some(aid) = &self.aid {
+            heading.extend_from_slice(&aid.helper.join[..64]);
+        }
+        for number in [self.layers.len(), words.len()].iter().chain(words) {
+            heading.extend_from_slice(&(*number as u32).to_le_bytes());
+        }
+        heading
+    }
+
+    /// Saves what it has in mind of `words`, all that it has taken in, so that it doesn't have to read them again.
+    pub fn save(&self, path: &str, words: &[usize]) -> Result<(), String> {
+        if words.len() != self.words {
+            return Err("those aren't the words it has in mind".to_string());
+        }
+        let failed = |_| "what was read can't be saved".to_string();
+        // It gets its name only once it is whole.
+        let part = format!("{}.part", path);
+        let mut file = File::create(&part).map_err(failed)?;
+        file.write_all(&self.heading(words)).map_err(failed)?;
+        for (list, bytes) in self.mind() {
+            file.write_all(&list.copy(bytes * words.len())).map_err(failed)?;
+        }
+        std::fs::rename(&part, path).map_err(failed)
+    }
+
+    /// Brings back what was saved, if it was these words with this model and helper.
+    pub fn bring_back(&mut self, path: &str, words: &[usize]) -> Result<bool, String> {
+        let Ok(file) = Mapped::open(path) else { return Ok(false) };
+        let heading = self.heading(words);
+        match file.part(0, heading.len()) {
+            Ok(start) if start == heading.as_slice() && words.len() <= self.room => {}
+            _ => return Ok(false),
+        }
+        let mut at = heading.len();
+        for (list, bytes) in self.mind() {
+            list.fill(file.part(at as u64, bytes * words.len())?);
+            at += bytes * words.len();
+        }
+        self.words = words.len();
+        Ok(true)
+    }
+
+    /// Takes in a group of words. Gives every word's raw score for coming next, after each of the group, if `wants_scores`.
+    /// `Glimmer::cap` brings them to the model's own scale; their order is the same.
+    pub fn think(&mut self, words: &[usize], wants_scores: bool) -> Result<Vec<f32>, String> {
+        let s = &self.glimmer.settings;
+        if words.is_empty() || words.len() > MOST || self.words + words.len() > self.room {
+            return Err("there is no room for more words".to_string());
+        }
+        self.prepare(words.len(), wants_scores)?;
+        let (mut states, mut inputs) = (Vec::new(), Vec::new());
+        for word in words {
+            let mut state = processor::row(self.glimmer.meanings, s.width, *word);
+            level(&mut state, s.before);
+            inputs.extend_from_slice(&scaled(&state, s.before, &self.glimmer.layers[0].norm));
+            states.extend_from_slice(&state);
+        }
+        self.work.before.write(&[self.words as u32]);
+        self.work.state.write_reals(&states);
+        self.work.input.write_halves(&inputs);
+        self.work.sums.write_reals(&processor::sums(&inputs));
+        for plan in &self.plans {
+            if plan.words == words.len() && plan.has_scores == wants_scores {
+                plan.orders.run()?;
+            }
+        }
+        self.words += words.len();
+        if !wants_scores {
+            return Ok(Vec::new());
+        }
+        Ok(self.work.scores.reals(words.len() * s.words))
+    }
+}
+
+impl<'a> Aid<'a> {
+    fn start(helper: &'a Helper, g: &Graphics, s: &Settings, room: usize) -> Result<Aid<'a>, String> {
+        let (all, kept, amounts, parts) = (s.heads * s.size, helper.keepers * s.size, s.width / helper.shared * 4, helper.seen.len());
+        let mut layers = Vec::new();
+        for layer in &helper.layers {
+            layers.push(HelperLayer {
+                ask: g.table(layer.ask, s.width, all)?,
+                key: g.table(layer.key, s.width, kept)?,
+                value: g.table(layer.value, s.width, kept)?,
+                out: g.table(layer.out, all, s.width)?,
+                inner_gate: g.table(layer.inner_gate, s.width, s.inner)?,
+                inner_up: g.table(layer.inner_up, s.width, s.inner)?,
+                inner_down: g.table(layer.inner_down, s.inner, s.width)?,
+                blend: g.table(layer.blend, s.width, amounts)?,
+                blend_base: g.list(&layer.blend_base)?,
+                inner_blend: g.table(layer.inner_blend, s.width, amounts)?,
+                inner_blend_base: g.list(&layer.inner_blend_base)?,
+                norm: g.list(&layer.norm)?,
+                inner_norm: g.list(&layer.inner_norm)?,
+                ask_norm: g.list(&layer.ask_norm)?,
+                key_norm: g.list(&layer.key_norm)?,
+                keys: g.empty(room * kept)?,
+                values: g.empty(room * kept)?,
+            });
+        }
+        Ok(Aid {
+            helper, layers,
+            join: g.table(helper.join, s.width * parts, s.width)?, join_norm: g.list(&helper.join_norm)?, last_norm: g.list(&helper.last_norm)?,
+            hint: g.table(helper.hint, s.width, helper.rank)?,
+            seen: g.empty(MOST * parts * s.width / 2)?, seen_sums: g.empty(MOST * parts * s.width / 32)?,
+            key: g.empty(MOST * kept)?, value: g.empty(MOST * kept)?, amounts: g.empty(MOST * amounts)?,
+            blended: g.empty(MOST * s.width)?, blended_sums: g.empty(MOST * s.width / 32)?,
+            hints: g.share((MOST * helper.rank * 4) as u64, true)?,
+            plans: Vec::new(),
+        })
+    }
+
+    /// Orders that keep what Glimmer thought about its latest words, for later guesses.
+    fn remember(&self, to: &mut Writer, w: &Work, s: &Settings, turns: Shared) -> Result<(), String> {
+        let keepers = self.helper.keepers as u32;
+        let g = to.graphics;
+        let settle = g.program(&shader::settle(s.width as u32, Finding::Alone, s.before), 6)?;
+        let ready_key = g.program(&shader::heads(keepers, s.size as u32, s.before, true, true, true), 7)?;
+        // The scores may still be reading the lists that this writes to.
+        to.orders.wait();
+        to.multiply(&self.join, self.seen, self.seen_sums, w.found)?;
+        to.orders.wait();
+        to.orders.add(settle, &[w.found, w.state, self.join_norm, self.join_norm, w.input, w.sums], to.words)?;
+        for layer in &self.layers {
+            to.orders.wait();
+            to.multiply(&layer.key, w.input, w.sums, self.key)?;
+            to.multiply(&layer.value, w.input, w.sums, self.value)?;
+            to.orders.wait();
+            to.orders.add(ready_key, &[self.key, layer.key_norm, turns, w.before, layer.keys, self.value, layer.values], to.words * keepers)?;
+        }
+        Ok(())
+    }
+
+    /// The orders for guessing: a block of the last word and blanks, all thought about at once.
+    fn plan(&self, words: usize, g: &Graphics, w: &Work, s: &Settings, turns: Shared, scores: &Table) -> Result<Plan, String> {
+        let mut to = Writer::new(g, words, self.layers.len() * 24 + 8)?;
+        let (n, width, shared) = (words as u32, s.width as u32, self.helper.shared as u32);
+        let (heads, keepers, size) = (s.heads as u32, self.helper.keepers as u32, s.size as u32);
+        let ready_ask = g.program(&shader::heads(heads, size, s.before, true, false, true), 7)?;
+        let ready_key = g.program(&shader::heads(keepers, size, s.before, true, true, true), 7)?;
+        let recall = g.program(&shader::recall(heads, keepers, size, self.helper.window as u32, n), 7)?;
+        let settle = g.program(&shader::settle(width, Finding::AsItIs, s.before), 6)?;
+        let blend = g.program(&shader::blend(n * s.inner as u32), 4)?;
+        let going_in = g.program(&shader::neighbours(n, width, shared, 0), 5)?;
+        let coming_out = g.program(&shader::neighbours(n, width, shared, 1), 5)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let next_norm = if i + 1 < self.layers.len() { self.layers[i + 1].norm } else { self.last_norm };
+            to.multiply(&layer.blend, w.input, w.sums, self.amounts)?;
+            to.then(going_in, &[w.input, self.amounts, layer.blend_base, self.blended, self.blended_sums], s.width)?;
+            to.multiply(&layer.ask, self.blended, self.blended_sums, w.ask)?;
+            to.multiply(&layer.key, self.blended, self.blended_sums, self.key)?;
+            to.multiply(&layer.value, self.blended, self.blended_sums, self.value)?;
+            to.orders.wait();
+            to.orders.add(ready_ask, &[w.ask, layer.ask_norm, turns, w.before, w.turned, w.ask, w.turned], n * heads)?;
+            to.orders.add(ready_key, &[self.key, layer.key_norm, turns, w.before, layer.keys, self.value, layer.values], n * keepers)?;
+            to.orders.wait();
+            to.orders.add(recall, &[w.turned, layer.keys, layer.values, w.gate, w.before, w.mix, w.mix_sums], n * keepers)?;
+            to.orders.wait();
+            to.multiply(&layer.out, w.mix, w.mix_sums, w.found)?;
+            to.then(coming_out, &[w.found, self.amounts, layer.blend_base, self.blended, self.blended_sums], s.width)?;
+            to.orders.add(settle, &[self.blended, w.state, layer.inner_norm, layer.inner_norm, w.input, w.sums], n)?;
+            to.orders.wait();
+            to.multiply(&layer.inner_blend, w.input, w.sums, self.amounts)?;
+            to.then(going_in, &[w.input, self.amounts, layer.inner_blend_base, self.blended, self.blended_sums], s.width)?;
+            to.multiply(&layer.inner_up, self.blended, self.blended_sums, w.up)?;
+            to.multiply(&layer.inner_gate, self.blended, self.blended_sums, w.inner_gate)?;
+            to.then(blend, &[w.up, w.inner_gate, w.inner, w.inner_sums], s.inner)?;
+            to.multiply(&layer.inner_down, w.inner, w.inner_sums, w.found)?;
+            to.then(coming_out, &[w.found, self.amounts, layer.inner_blend_base, self.blended, self.blended_sums], s.width)?;
+            to.orders.add(settle, &[self.blended, w.state, next_norm, next_norm, w.input, w.sums], n)?;
+            to.orders.wait();
+        }
+        to.multiply(scores, w.input, w.sums, w.scores)?;
+        to.multiply(&self.hint, w.input, w.sums, self.hints)?;
+        to.orders.end()?;
+        Ok(Plan { words, has_scores: true, orders: to.orders })
+    }
+}

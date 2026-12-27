@@ -1,0 +1,225 @@
+//! Opens a model file (GGUF): its facts, its word list and where each table of numbers is.
+use std::fs::File;
+use std::io::Read;
+
+pub enum Fact {
+    Whole(u64),
+    Real(f64),
+    Text(Vec<u8>),
+    Words(Vec<Vec<u8>>),
+    Numbers(Vec<f64>),
+}
+
+pub struct Table {
+    pub name: Vec<u8>,
+    pub sizes: Vec<u64>,
+    pub kind: u32,
+    pub start: u64,
+}
+
+pub struct Model {
+    pub facts: Vec<(Vec<u8>, Fact)>,
+    pub tables: Vec<Table>,
+    /// Where the tables' numbers begin in the file.
+    pub data: u64,
+}
+
+struct Input {
+    file: File,
+    buffer: Vec<u8>,
+    at: usize,
+    end: usize,
+    passed: u64,
+}
+
+const TOO_LONG: u64 = 1 << 26;
+
+impl Input {
+    fn byte(&mut self) -> Result<u8, String> {
+        if self.at == self.end {
+            self.passed += self.end as u64;
+            self.at = 0;
+            self.end = match self.file.read(&mut self.buffer) {
+                Ok(count) => count,
+                Err(_) => return Err("the file can't be read".to_string()),
+            };
+            if self.end == 0 {
+                return Err("the file ends too early".to_string());
+            }
+        }
+        self.at += 1;
+        Ok(self.buffer[self.at - 1])
+    }
+
+    fn whole(&mut self, bytes: u32) -> Result<u64, String> {
+        let mut value = 0u64;
+        for i in 0..bytes {
+            value |= (self.byte()? as u64) << (8 * i);
+        }
+        Ok(value)
+    }
+
+    fn count(&mut self) -> Result<u64, String> {
+        let count = self.whole(8)?;
+        if count > TOO_LONG { Err("a list in the file is too long".to_string()) } else { Ok(count) }
+    }
+
+    fn text(&mut self) -> Result<Vec<u8>, String> {
+        let mut text = Vec::new();
+        for _ in 0..self.count()? {
+            text.push(self.byte()?);
+        }
+        Ok(text)
+    }
+
+    fn one(&mut self, kind: u32) -> Result<Fact, String> {
+        Ok(match kind {
+            0 | 7 => Fact::Whole(self.whole(1)?),
+            1 => Fact::Real(self.whole(1)? as u8 as i8 as f64),
+            2 => Fact::Whole(self.whole(2)?),
+            3 => Fact::Real(self.whole(2)? as u16 as i16 as f64),
+            4 => Fact::Whole(self.whole(4)?),
+            5 => Fact::Real(self.whole(4)? as u32 as i32 as f64),
+            6 => Fact::Real(f32::from_bits(self.whole(4)? as u32) as f64),
+            8 => Fact::Text(self.text()?),
+            10 => Fact::Whole(self.whole(8)?),
+            11 => Fact::Real(self.whole(8)? as i64 as f64),
+            12 => Fact::Real(f64::from_bits(self.whole(8)?)),
+            _ => return Err("the file has a fact of an unknown kind".to_string()),
+        })
+    }
+
+    fn fact(&mut self) -> Result<Fact, String> {
+        let kind = self.whole(4)? as u32;
+        if kind != 9 {
+            return self.one(kind);
+        }
+        let kind = self.whole(4)? as u32;
+        let count = self.count()?;
+        if kind == 8 {
+            let mut words = Vec::new();
+            for _ in 0..count {
+                words.push(self.text()?);
+            }
+            return Ok(Fact::Words(words));
+        }
+        let mut numbers = Vec::new();
+        for _ in 0..count {
+            match self.one(kind)? {
+                Fact::Whole(n) => numbers.push(n as f64),
+                Fact::Real(n) => numbers.push(n),
+                _ => return Err("the file has a list inside a list".to_string()),
+            }
+        }
+        Ok(Fact::Numbers(numbers))
+    }
+}
+
+impl Model {
+    pub fn open(path: &str) -> Result<Model, String> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(_) => return Err("the file can't be opened".to_string()),
+        };
+        let mut input = Input { file, buffer: vec![0; 1 << 20], at: 0, end: 0, passed: 0 };
+        if input.whole(4)? != 0x46554747 {
+            return Err("this isn't a GGUF model file".to_string());
+        }
+        let version = input.whole(4)?;
+        if version != 3 && version != 2 {
+            return Err("this GGUF version isn't supported".to_string());
+        }
+        let table_count = input.count()?;
+        let fact_count = input.count()?;
+        let mut facts = Vec::new();
+        for _ in 0..fact_count {
+            let name = input.text()?;
+            facts.push((name, input.fact()?));
+        }
+        let mut tables = Vec::new();
+        for _ in 0..table_count {
+            let name = input.text()?;
+            let dimensions = input.whole(4)?;
+            if dimensions > 4 {
+                return Err("a table has too many dimensions".to_string());
+            }
+            let mut sizes = Vec::new();
+            for _ in 0..dimensions {
+                sizes.push(input.whole(8)?);
+            }
+            let kind = input.whole(4)? as u32;
+            tables.push(Table { name, sizes, kind, start: input.whole(8)? });
+        }
+        let mut model = Model { facts, tables, data: 0 };
+        let step = match model.whole("general.alignment") {
+            Some(0) => return Err("the file's alignment is zero".to_string()),
+            Some(step) => step,
+            None => 32,
+        };
+        let here = input.passed + input.at as u64;
+        model.data = here.div_ceil(step) * step;
+        Ok(model)
+    }
+
+    pub fn fact(&self, name: &str) -> Option<&Fact> {
+        for (known, fact) in &self.facts {
+            if known.as_slice() == name.as_bytes() {
+                return Some(fact);
+            }
+        }
+        None
+    }
+
+    pub fn whole(&self, name: &str) -> Option<u64> {
+        match self.fact(name) {
+            Some(Fact::Whole(n)) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn table(&self, name: &str) -> Option<&Table> {
+        for table in &self.tables {
+            if table.name.as_slice() == name.as_bytes() {
+                return Some(table);
+            }
+        }
+        None
+    }
+}
+
+unsafe extern "C" {
+    fn open(path: *const u8, flags: i32) -> i32;
+    fn lseek(file: i32, to: i64, from: i32) -> i64;
+    fn mmap(at: *const u8, bytes: usize, can: i32, flags: i32, file: i32, start: i64) -> *const u8;
+}
+
+/// The whole file as if it were in memory. The system reads the parts that we touch, and keeps them while there is room.
+pub struct Mapped {
+    data: *const u8,
+    bytes: usize,
+}
+
+impl Mapped {
+    pub fn open(path: &str) -> Result<Mapped, String> {
+        let mut name = path.as_bytes().to_vec();
+        name.push(0);
+        let file = unsafe { open(name.as_ptr(), 0) };
+        let bytes = if file < 0 { -1 } else { unsafe { lseek(file, 0, 2) } };
+        if bytes <= 0 {
+            return Err("the file can't be opened".to_string());
+        }
+        let data = unsafe { mmap(std::ptr::null(), bytes as usize, 1, 1, file, 0) };
+        if data as usize == usize::MAX {
+            return Err("the file can't be put in memory".to_string());
+        }
+        Ok(Mapped { data, bytes: bytes as usize })
+    }
+
+    /// Stays in memory until the program ends.
+    pub fn part(&self, start: u64, count: usize) -> Result<&'static [u8], String> {
+        if start > self.bytes as u64 || count as u64 > self.bytes as u64 - start {
+            return Err("the file ends too early".to_string());
+        }
+        Ok(unsafe { std::slice::from_raw_parts(self.data.add(start as usize), count) })
+    }
+}

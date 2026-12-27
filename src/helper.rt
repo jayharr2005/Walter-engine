@@ -1,0 +1,143 @@
+//! Glimmer's helper from Meta: a small model that guesses several words at once from what Glimmer was thinking.
+use crate::glimmer::{Settings, full, packed, plain, real, whole};
+use crate::model::{Fact, Mapped, Model};
+
+pub struct HelperLayer {
+    pub ask: &'static [u8],
+    pub key: &'static [u8],
+    pub value: &'static [u8],
+    pub out: &'static [u8],
+    pub inner_gate: &'static [u8],
+    pub inner_up: &'static [u8],
+    pub inner_down: &'static [u8],
+    /// How much of a word and of the one before it to mix, going in and coming out. The bases are the usual amounts.
+    pub blend: &'static [u8],
+    pub blend_base: Vec<f32>,
+    pub inner_blend: &'static [u8],
+    pub inner_blend_base: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub inner_norm: Vec<f32>,
+    pub ask_norm: Vec<f32>,
+    pub key_norm: Vec<f32>,
+}
+
+pub struct Helper {
+    pub keepers: usize,
+    pub window: usize,
+    /// How many numbers beside each other share an amount.
+    pub shared: usize,
+    pub layers: Vec<HelperLayer>,
+    /// It sees Glimmer's state as it goes into these layers.
+    pub seen: Vec<usize>,
+    pub join: &'static [u8],
+    pub join_norm: Vec<f32>,
+    pub last_norm: Vec<f32>,
+    pub hint: &'static [u8],
+    pub rank: usize,
+    choices: usize,
+    earlier: &'static [u8],
+    later: &'static [u8],
+    /// The word that stands for one still to be guessed.
+    pub blank: usize,
+}
+
+impl Helper {
+    pub fn open(model: &Model, file: &Mapped, s: &Settings) -> Result<Helper, String> {
+        let number = |name: &str| whole(model, &format!("dflash.{}", name));
+        match model.fact("general.architecture") {
+            Some(Fact::Text(name)) if name.as_slice() == b"dflash" => {}
+            _ => return Err("the helper file isn't Glimmer's helper".to_string()),
+        }
+        let fits = number("embedding_length")? == s.width && number("feed_forward_length")? == s.inner && number("attention.head_count")? == s.heads
+            && number("attention.key_length")? == s.size && number("conv_kernel_size")? == 2
+            && real(model, "dflash.rope.freq_base")? == s.turn_base && real(model, "dflash.attention.layer_norm_rms_epsilon")? == s.before;
+        let seen = match model.fact("dflash.target_layers") {
+            Some(Fact::Numbers(seen)) => seen.iter().map(|n| *n as usize).collect::<Vec<usize>>(),
+            _ => return Err("the helper doesn't say which layers it looks at".to_string()),
+        };
+        let (keepers, shared, rank) = (number("attention.head_count_kv")?, number("conv_group_size")?, number("selector_rank")?);
+        if !fits || shared != 16 || s.heads % keepers != 0 || seen.contains(&0) {
+            return Err("the helper doesn't fit this Glimmer".to_string());
+        }
+        let (all, kept, amounts) = (s.heads * s.size, keepers * s.size, s.width / shared * 4);
+        let mut layers = Vec::new();
+        for i in 0..number("block_count")? {
+            let table = |name: &str, columns: usize, rows: usize| packed(model, file, &format!("blk.{}.{}.weight", i, name), columns, rows);
+            let list = |name: &str, sizes: &[usize]| plain(model, file, &format!("blk.{}.{}", i, name), sizes);
+            layers.push(HelperLayer {
+                ask: table("attn_q", s.width, all)?,
+                key: table("attn_k", s.width, kept)?,
+                value: table("attn_v", s.width, kept)?,
+                out: table("attn_output", all, s.width)?,
+                inner_gate: table("ffn_gate", s.width, s.inner)?,
+                inner_up: table("ffn_up", s.width, s.inner)?,
+                inner_down: table("ffn_down", s.inner, s.width)?,
+                blend: full(model, file, &format!("blk.{}.attn_conv_proj.weight", i), s.width, amounts)?,
+                blend_base: list("attn_conv_base", &[s.width, 2, 2])?,
+                inner_blend: full(model, file, &format!("blk.{}.ffn_conv_proj.weight", i), s.width, amounts)?,
+                inner_blend_base: list("ffn_conv_base", &[s.width, 2, 2])?,
+                norm: list("attn_norm.weight", &[s.width])?,
+                inner_norm: list("ffn_norm.weight", &[s.width])?,
+                ask_norm: list("attn_q_norm.weight", &[s.size])?,
+                key_norm: list("attn_k_norm.weight", &[s.size])?,
+            });
+        }
+        let blank = whole(model, "tokenizer.ggml.mask_token_id")?;
+        if blank >= s.words {
+            return Err("the helper's blank word isn't one of Glimmer's".to_string());
+        }
+        Ok(Helper {
+            keepers, window: number("attention.sliding_window")?, shared, layers,
+            join: packed(model, file, "fc.weight", s.width * seen.len(), s.width)?,
+            join_norm: plain(model, file, "enc.output_norm.weight", &[s.width])?,
+            last_norm: plain(model, file, "output_norm.weight", &[s.width])?,
+            hint: full(model, file, "selector_hidden.weight", s.width, rank)?,
+            earlier: full(model, file, "selector_predecessor.weight", rank, s.words)?,
+            later: full(model, file, "selector_successor.weight", rank, s.words)?,
+            choices: number("selector_top_k")?, seen, rank, blank,
+        })
+    }
+
+    fn row(&self, table: &[u8], word: usize) -> Vec<f32> {
+        let mut row = Vec::new();
+        for two in table[word * self.rank * 2..(word + 1) * self.rank * 2].chunks_exact(2) {
+            row.push(f32::from_bits((two[0] as u32) << 16 | (two[1] as u32) << 24));
+        }
+        row
+    }
+
+    /// Picks the guesses one after another: each of the likeliest words is scored by itself and by how well it follows the one before.
+    /// Stops when the chance that all the guesses so far are right falls below `level`.
+    pub fn pick(&self, last: usize, scores: &[f32], hints: &[f32], level: f32) -> Vec<usize> {
+        let words = scores.len() / (hints.len() / self.rank);
+        let mut guess = Vec::new();
+        let (mut earlier, mut chance) = (last, 1.0);
+        for (scores, hint) in scores.chunks_exact(words).zip(hints.chunks_exact(self.rank)).skip(1) {
+            let mut wants = self.row(self.earlier, earlier);
+            for (a, b) in wants.iter_mut().zip(hint) {
+                *a *= *b;
+            }
+            let (mut best, mut best_score) = (0, f32::MIN);
+            let mut found = Vec::new();
+            for word in crate::guess::best(scores, self.choices) {
+                let score = scores[word] + crate::processor::fit(&wants, &self.row(self.later, word));
+                found.push(score);
+                if score > best_score {
+                    best = word;
+                    best_score = score;
+                }
+            }
+            let mut sum = 0.0;
+            for score in &found {
+                sum += (*score - best_score).exp();
+            }
+            chance /= sum;
+            if chance < level {
+                break;
+            }
+            guess.push(best);
+            earlier = best;
+        }
+        guess
+    }
+}

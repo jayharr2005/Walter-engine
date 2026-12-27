@@ -1,0 +1,310 @@
+//! Glimmer's way of thinking, one word at a time on the processor. The other places have to agree with this one.
+use crate::model::{Fact, Mapped, Model, Table};
+use crate::processor;
+
+/// Added to a mean square before it divides, so that a list of zeros stays zeros.
+pub const AFTER: f32 = 1e-8;
+
+pub struct Settings {
+    pub width: usize,
+    pub inner: usize,
+    pub heads: usize,
+    /// Heads that keep what earlier words meant. Each serves several of the others.
+    pub keepers: usize,
+    pub size: usize,
+    pub words: usize,
+    pub before: f32,
+    pub turn_base: f32,
+    pub score_scale: f32,
+    pub score_cap: f32,
+    /// How far back most layers look.
+    pub window: usize,
+}
+
+pub struct Layer {
+    pub ask: &'static [u8],
+    pub key: &'static [u8],
+    pub value: &'static [u8],
+    pub gate: &'static [u8],
+    pub out: &'static [u8],
+    pub inner_gate: &'static [u8],
+    pub inner_up: &'static [u8],
+    pub inner_down: &'static [u8],
+    pub norm: Vec<f32>,
+    pub after_norm: Vec<f32>,
+    pub inner_norm: Vec<f32>,
+    pub after_inner_norm: Vec<f32>,
+    pub ask_norm: Vec<f32>,
+    pub key_norm: Vec<f32>,
+    /// This layer looks back only as far as the window, and knows where in the text each word is.
+    pub is_near: bool,
+}
+
+pub struct Glimmer {
+    pub settings: Settings,
+    pub layers: Vec<Layer>,
+    pub meanings: &'static [u8],
+    pub scores: &'static [u8],
+    pub last_norm: Vec<f32>,
+}
+
+/// What the layers keep of the words so far.
+pub struct Memory {
+    pub keys: Vec<Vec<f32>>,
+    pub values: Vec<Vec<f32>>,
+    pub words: usize,
+}
+
+pub fn whole(model: &Model, name: &str) -> Result<usize, String> {
+    match model.whole(name) {
+        Some(n) if n > 0 && n < 1 << 24 => Ok(n as usize),
+        _ => Err(format!("the model file doesn't give a usable {}", name)),
+    }
+}
+
+pub fn real(model: &Model, name: &str) -> Result<f32, String> {
+    match model.fact(name) {
+        Some(Fact::Real(n)) if *n > 0.0 => Ok(*n as f32),
+        _ => Err(format!("the model file doesn't give a usable {}", name)),
+    }
+}
+
+fn find<'a>(model: &'a Model, name: &str, kind: u32, sizes: &[usize]) -> Result<&'a Table, String> {
+    let table = model.table(name).ok_or(format!("the model has no table {}", name))?;
+    let mut fits = table.kind == kind && table.sizes.len() == sizes.len();
+    for (a, b) in table.sizes.iter().zip(sizes) {
+        fits = fits && *a == *b as u64;
+    }
+    if fits { Ok(table) } else { Err(format!("the table {} isn't the kind or size it should be", name)) }
+}
+
+pub fn packed(model: &Model, file: &Mapped, name: &str, columns: usize, rows: usize) -> Result<&'static [u8], String> {
+    if columns % processor::BLOCK != 0 {
+        return Err(format!("the table {} has rows of an odd length", name));
+    }
+    let table = find(model, name, 12, &[columns, rows])?;
+    file.part(model.data + table.start, columns / processor::BLOCK * processor::BYTES * rows)
+}
+
+/// A table of 16-bit numbers.
+pub fn full(model: &Model, file: &Mapped, name: &str, columns: usize, rows: usize) -> Result<&'static [u8], String> {
+    let table = find(model, name, 30, &[columns, rows])?;
+    file.part(model.data + table.start, columns * rows * 2)
+}
+
+pub fn plain(model: &Model, file: &Mapped, name: &str, sizes: &[usize]) -> Result<Vec<f32>, String> {
+    let table = find(model, name, 0, sizes)?;
+    let count = sizes.iter().product::<usize>();
+    let mut numbers = Vec::new();
+    for four in file.part(model.data + table.start, count * 4)?.chunks_exact(4) {
+        numbers.push(f32::from_bits(four[0] as u32 | (four[1] as u32) << 8 | (four[2] as u32) << 16 | (four[3] as u32) << 24));
+    }
+    Ok(numbers)
+}
+
+impl Glimmer {
+    pub fn open(model: &Model, file: &Mapped) -> Result<Glimmer, String> {
+        match model.fact("general.architecture") {
+            Some(Fact::Text(name)) if name.as_slice() == b"muse-glimmer" => {}
+            _ => return Err("walter.rt can only think with Glimmer so far".to_string()),
+        }
+        let settings = Settings {
+            width: whole(model, "muse-glimmer.embedding_length")?,
+            inner: whole(model, "muse-glimmer.feed_forward_length")?,
+            heads: whole(model, "muse-glimmer.attention.head_count")?,
+            keepers: whole(model, "muse-glimmer.attention.head_count_kv")?,
+            size: whole(model, "muse-glimmer.attention.key_length")?,
+            words: whole(model, "muse-glimmer.vocab_size")?,
+            before: real(model, "muse-glimmer.attention.layer_norm_rms_epsilon")?,
+            turn_base: real(model, "muse-glimmer.rope.freq_base")?,
+            score_scale: real(model, "muse-glimmer.logit_scale")?,
+            score_cap: real(model, "muse-glimmer.final_logit_softcapping")?,
+            window: whole(model, "muse-glimmer.attention.sliding_window")?,
+        };
+        let s = &settings;
+        if s.heads % s.keepers != 0 || s.size % 2 != 0 {
+            return Err("the model's heads don't share out evenly".to_string());
+        }
+        let near = match model.fact("muse-glimmer.attention.sliding_window_pattern") {
+            Some(Fact::Numbers(near)) if near.len() == whole(model, "muse-glimmer.block_count")? => near,
+            _ => return Err("the model file doesn't say which layers look back how far".to_string()),
+        };
+        let (all, kept) = (s.heads * s.size, s.keepers * s.size);
+        let mut layers = Vec::new();
+        for i in 0..near.len() {
+            let table = |name: &str, columns: usize, rows: usize| packed(model, file, &format!("blk.{}.{}.weight", i, name), columns, rows);
+            let list = |name: &str, count: usize| plain(model, file, &format!("blk.{}.{}.weight", i, name), &[count]);
+            layers.push(Layer {
+                ask: table("attn_q", s.width, all)?,
+                key: table("attn_k", s.width, kept)?,
+                value: table("attn_v", s.width, kept)?,
+                gate: table("attn_gate", s.width, all)?,
+                out: table("attn_output", all, s.width)?,
+                inner_gate: table("ffn_gate", s.width, s.inner)?,
+                inner_up: table("ffn_up", s.width, s.inner)?,
+                inner_down: table("ffn_down", s.inner, s.width)?,
+                norm: list("attn_norm", s.width)?,
+                after_norm: list("post_attention_norm", s.width)?,
+                inner_norm: list("ffn_norm", s.width)?,
+                after_inner_norm: list("post_ffw_norm", s.width)?,
+                ask_norm: list("attn_q_norm", s.size)?,
+                key_norm: list("attn_k_norm", s.size)?,
+                is_near: near[i] != 0.0,
+            });
+        }
+        let meanings = packed(model, file, "token_embd.weight", s.width, s.words)?;
+        let scores = packed(model, file, "output.weight", s.width, s.words)?;
+        let last_norm = plain(model, file, "output_norm.weight", &[s.width])?;
+        Ok(Glimmer { settings, layers, meanings, scores, last_norm })
+    }
+
+    pub fn memory(&self) -> Memory {
+        Memory { keys: vec![Vec::new(); self.layers.len()], values: vec![Vec::new(); self.layers.len()], words: 0 }
+    }
+
+    /// Takes in one word, and gives every word's score for coming next if `wants_scores`.
+    pub fn think(&self, word: usize, memory: &mut Memory, wants_scores: bool, workers: usize) -> Vec<f32> {
+        let s = &self.settings;
+        let here = memory.words;
+        let mut state = processor::row(self.meanings, s.width, word);
+        level(&mut state, s.before);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let input = scaled(&state, s.before, &layer.norm);
+            let all = s.heads * s.size;
+            let kept = s.keepers * s.size;
+            let mut ask = times(layer.ask, &input, all, workers);
+            let mut key = times(layer.key, &input, kept, workers);
+            let value = times(layer.value, &input, kept, workers);
+            let gate = times(layer.gate, &input, all, workers);
+            for head in ask.chunks_exact_mut(s.size) {
+                level(head, s.before);
+                multiply_by(head, &layer.ask_norm);
+            }
+            for head in key.chunks_exact_mut(s.size) {
+                level(head, s.before);
+                multiply_by(head, &layer.key_norm);
+            }
+            if layer.is_near {
+                for head in ask.chunks_exact_mut(s.size).chain(key.chunks_exact_mut(s.size)) {
+                    for (pair, two) in head.chunks_exact_mut(2).enumerate() {
+                        turn(two, self.angle(here, pair));
+                    }
+                }
+            }
+            memory.keys[i].extend_from_slice(&key);
+            memory.values[i].extend_from_slice(&value);
+            let first = if layer.is_near && here + 1 > s.window { here + 1 - s.window } else { 0 };
+            let mut found = recall(&ask, &memory.keys[i], &memory.values[i], first, here + 1, s);
+            for (out, gate) in found.iter_mut().zip(&gate) {
+                *out *= 1.0 / (1.0 + (-*gate).exp());
+            }
+            let found = times(layer.out, &found, s.width, workers);
+            add(&mut state, &scaled(&found, AFTER, &layer.after_norm));
+
+            let input = scaled(&state, s.before, &layer.inner_norm);
+            let mut inner = times(layer.inner_up, &input, s.inner, workers);
+            for (up, gate) in inner.iter_mut().zip(&times(layer.inner_gate, &input, s.inner, workers)) {
+                *up *= *gate / (1.0 + (-*gate).exp());
+            }
+            let found = times(layer.inner_down, &inner, s.width, workers);
+            add(&mut state, &scaled(&found, AFTER, &layer.after_inner_norm));
+        }
+        memory.words += 1;
+        if !wants_scores {
+            return Vec::new();
+        }
+        let mut scores = times(self.scores, &scaled(&state, s.before, &self.last_norm), s.words, workers);
+        self.cap(&mut scores);
+        scores
+    }
+
+    /// Brings raw scores to the model's own scale, where none can pass the cap.
+    pub fn cap(&self, scores: &mut [f32]) {
+        let s = &self.settings;
+        for score in scores.iter_mut() {
+            *score = (*score * s.score_scale / s.score_cap).tanh() * s.score_cap;
+        }
+    }
+
+    /// How far a pair of a head's numbers turns for a word at this place in the text.
+    pub fn angle(&self, place: usize, pair: usize) -> f32 {
+        place as f32 * self.settings.turn_base.powf(-2.0 * pair as f32 / self.settings.size as f32)
+    }
+}
+
+fn times(table: &[u8], list: &[f32], rows: usize, workers: usize) -> Vec<f32> {
+    let mut answer = vec![0f32; rows];
+    processor::multiply(table, list.len(), list, &mut answer, workers);
+    answer
+}
+
+fn add(to: &mut [f32], more: &[f32]) {
+    for (a, b) in to.iter_mut().zip(more) {
+        *a += *b;
+    }
+}
+
+fn multiply_by(list: &mut [f32], other: &[f32]) {
+    for (a, b) in list.iter_mut().zip(other) {
+        *a *= *b;
+    }
+}
+
+/// Brings a list to an average size of one.
+pub fn level(list: &mut [f32], extra: f32) {
+    let mut sum = 0f64;
+    for a in list.iter() {
+        sum += *a as f64 * *a as f64;
+    }
+    let scale = 1.0 / ((sum / list.len() as f64) as f32 + extra).sqrt();
+    for a in list.iter_mut() {
+        *a *= scale;
+    }
+}
+
+pub fn scaled(list: &[f32], extra: f32, by: &[f32]) -> Vec<f32> {
+    let mut list = list.to_vec();
+    level(&mut list, extra);
+    multiply_by(&mut list, by);
+    list
+}
+
+/// Turns a pair of numbers by an angle.
+fn turn(pair: &mut [f32], angle: f32) {
+    let (sin, cos) = angle.sin_cos();
+    let (a, b) = (pair[0], pair[1]);
+    pair[0] = a * cos - b * sin;
+    pair[1] = a * sin + b * cos;
+}
+
+/// Each head weighs the earlier words by how well their keys fit what it asks, and mixes their values.
+fn recall(ask: &[f32], keys: &[f32], values: &[f32], first: usize, end: usize, s: &Settings) -> Vec<f32> {
+    let kept = s.keepers * s.size;
+    let scale = 1.0 / (s.size as f32).sqrt();
+    let mut all = Vec::new();
+    for (h, ask) in ask.chunks_exact(s.size).enumerate() {
+        let offset = h / (s.heads / s.keepers) * s.size;
+        let mut weights = Vec::new();
+        let mut most = f32::MIN;
+        for word in first..end {
+            let key = &keys[word * kept + offset..word * kept + offset + s.size];
+            let fit = processor::fit(ask, key) * scale;
+            most = most.max(fit);
+            weights.push(fit);
+        }
+        let mut sum = 0f32;
+        for weight in weights.iter_mut() {
+            *weight = (*weight - most).exp();
+            sum += *weight;
+        }
+        let mut out = vec![0f32; s.size];
+        for (word, weight) in (first..end).zip(&weights) {
+            let value = &values[word * kept + offset..word * kept + offset + s.size];
+            for (a, b) in out.iter_mut().zip(value) {
+                *a += *weight / sum * *b;
+            }
+        }
+        all.extend_from_slice(&out);
+    }
+    all
+}
