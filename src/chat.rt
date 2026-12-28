@@ -331,6 +331,9 @@ impl<'a> Answer<'a> {
         Answer { words, signs, tools, is_heading: true, to: String::new(), held: Vec::new(), has_said: false, is_first: true }
     }
 
+    /// Whether it is in the middle of a thought.
+    pub fn is_thinking(&self) -> bool { !self.is_heading && self.to.as_str() == "self" }
+
     pub fn take(&mut self, word: usize) -> Option<Piece> {
         if word == self.signs.message {
             let heading = String::from_utf8_lossy(&self.held).into_owned();

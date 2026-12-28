@@ -79,6 +79,7 @@ walter serve glimmer.gguf helper.gguf 127.0.0.1:8080 low 7 0.3 65536 saved
 - `ROOM`: the most words in one talk, instructions included.
 - `FOLDER`: where it keeps what it took in from the last four long instructions, about 150 MB for each 1,000 words. Treat it as private.
 - It answers one request at a time; others wait their turn.
+- With `WALTER_PAUSE=10`, a streamed answer to a request with tools doesn't end when it reaches its `max_tokens`. It waits up to 10 minutes, and `reasoning_content` gets a line like `[[paused 3 4096]]`: the pause's number and how many words were written so far. Post `{"pause": 3}` to `/v1/pause` to let it go on from the same word with as many again, or `{"pause": 3, "answer_now": true}` to have it stop thinking and answer.
 - Without a key it only accepts callers on the same computer. To let others in, put a long random key in a file and name the file in `WALTER_KEY_FILE`. Callers send it as a bearer token. The connection isn't encrypted, so keep it on a network you trust.
 
 ## Checks
