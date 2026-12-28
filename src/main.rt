@@ -234,7 +234,7 @@ fn ask(path: &str, helper_path: &str, instructions: &str, effort: &str, ahead: u
     if instructions != "-" {
         let begin = Instant::now();
         let saved = format!("{}.{}.mind", instructions, strength);
-        thinker.bring_back(saved.as_str(), &text[..fixed])?;
+        thinker.bring_back(saved.as_str(), &text[..fixed]);
         println!("[brought back {} words in {:.2} s]", thinker.words, begin.elapsed().as_secs_f64());
         if thinker.words < fixed {
             talk::read(&mut thinker, &text, fixed, &mut || true)?;

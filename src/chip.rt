@@ -385,20 +385,21 @@ impl<'a> Thinker<'a> {
         self.open_saved(path).map(|(_, words, _)| words).unwrap_or_default()
     }
 
-    /// Brings back what was saved, as far as it is of the same words as these. `words` says how many that is.
-    pub fn bring_back(&mut self, path: &str, words: &[usize]) -> Result<(), String> {
-        let Some((mut file, saved, reached)) = self.open_saved(path) else { return Ok(()) };
+    /// Brings back what was saved, as far as it is of the same words as these. `words` says how many that is: none if the file is damaged.
+    pub fn bring_back(&mut self, path: &str, words: &[usize]) {
         // Until all of it is back, it has nothing in mind.
         self.back_to(0);
+        let Some((mut file, saved, reached)) = self.open_saved(path) else { return };
         for (list, bytes) in self.mind(saved.len()) {
             let mut part = vec![0u8; bytes];
-            file.read_exact(&mut part).map_err(|_| "what was saved can't be read".to_string())?;
+            if file.read_exact(&mut part).is_err() {
+                return;
+            }
             list.fill(&part);
         }
         self.words = saved.len();
         self.reached = reached;
         self.back_to(agreed(&saved, words));
-        Ok(())
     }
 
     /// How many bytes everything it has in mind takes.

@@ -297,7 +297,7 @@ impl Shelf {
         self.turn += 1;
         match best {
             Some(i) => {
-                thinker.bring_back(self.path(i).as_str(), &talk.text[..last])?;
+                thinker.bring_back(self.path(i).as_str(), &talk.text[..last]);
                 self.used[i] = self.turn;
             }
             None => thinker.back_to(shared),
