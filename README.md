@@ -103,7 +103,7 @@ Guessing doesn't change the answer: a guess is kept only when the model would ha
 
 ## The ideas behind it
 
-Walter-engine is by Jay Harrison, co-authored with Claude Opus 5.6. These choices shaped it:
+Walter-engine is by Jay Harrison, co-authored by Claude Opus 5.6. These choices shaped it:
 
 - **Group the words.** Every word uses all of the model's numbers, so several words share one trip through memory.
 - **Drop what scores too low.** Guessing stops as soon as the guesses are unlikely to be right, instead of always going the full length.
