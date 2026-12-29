@@ -150,7 +150,7 @@ impl Line {
 
 /// Lets callers in, each on a thread of its own.
 pub fn open_door(listener: TcpListener, desk: Arc<Desk>) {
-    std::thread::spawn_endless(move || loop {
+    std::thread::spawn_detached(move || loop {
         let Ok((stream, _)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(100));
             continue;
