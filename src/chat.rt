@@ -241,7 +241,9 @@ pub fn read(request: &Json, words: &Words, signs: &Signs, effort: &str) -> Resul
     let form = request.get("response_format").and_then(|form| form.get("json_schema")).and_then(|form| form.get("schema"));
     let mut text = vec![signs.begin];
     say(&mut text, words, signs, "system", system(told.as_str(), &tools, form, strength).as_str(), signs.end)?;
-    let fixed = text.len();
+    // Every system message at the start is worth keeping: they are the same from one talk to the next.
+    let mut fixed = text.len();
+    let mut is_start = true;
 
     // The names of the tools that were called, by the calls' own names.
     let mut called: Vec<(String, String)> = Vec::new();
@@ -249,8 +251,15 @@ pub fn read(request: &Json, words: &Words, signs: &Signs, effort: &str) -> Resul
         let role = message.text_of("role");
         let said = plain(content(message)?.as_str());
         match role {
-            "system" | "developer" | "user" => say(&mut text, words, signs, role, said.as_str(), signs.end)?,
+            "system" | "developer" | "user" => {
+                say(&mut text, words, signs, role, said.as_str(), signs.end)?;
+                is_start = is_start && role != "user";
+                if is_start {
+                    fixed = text.len();
+                }
+            }
             "tool" => {
+                is_start = false;
                 let id = message.text_of("tool_call_id");
                 let mut name = message.text_of("name");
                 if name.is_empty() {
@@ -265,6 +274,7 @@ pub fn read(request: &Json, words: &Words, signs: &Signs, effort: &str) -> Resul
                 say(&mut text, words, signs, who.as_str(), format!("<tool_output name=\"{}\">\n{}\n</tool_output>", plain_name(name), said).as_str(), signs.end)?;
             }
             "assistant" => {
+                is_start = false;
                 let thought = match message.text_of("reasoning_content") {
                     "" => message.text_of("reasoning"),
                     thought => thought,

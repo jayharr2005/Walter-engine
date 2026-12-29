@@ -14,6 +14,7 @@ used = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": 
 CASES = {
     "one question": {"messages": [{"role": "user", "content": "Hi"}]},
     "instructions": {"messages": [{"role": "system", "content": "Reasoning effort is yours.\nBe brief. "}, {"role": "user", "content": "Hi"}]},
+    "instructions in two parts": {"messages": [{"role": "system", "content": "Be brief."}, {"role": "system", "content": "It is Monday."}, {"role": "user", "content": "Hi"}], "tools": [weather]},
     "own strength": {"messages": [{"role": "system", "content": "Reasoning effort: 100"}, {"role": "user", "content": "Hi"}]},
     "in parts": {"messages": [{"role": "user", "content": [{"type": "text", "text": "One. "}, {"type": "text", "text": "Two."}]}]},
     "a tool": {"messages": [{"role": "user", "content": "Weather?"}], "tools": [weather]},

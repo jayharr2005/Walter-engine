@@ -349,7 +349,7 @@ fn pass_on(stream: &mut TcpStream, line: &Line, streams: bool, desk: &Desk) {
 struct Shelf { folder: String, used: [u64; 4], turn: u64, known: usize }
 
 /// Fewer new words than this aren't worth a file.
-const WORTH: usize = 512;
+const WORTH: usize = 128;
 
 impl Shelf {
     fn path(&self, i: usize) -> String { format!("{}/{}.mind", self.folder, i) }
