@@ -1,3 +1,4 @@
+#!/bin/bash
 # LLAMA=.../llama-server yardstick.sh MODEL TEXT COUNT   what llama.cpp says comes next, with its scores, to check walter.rt against. Needs nothing from it otherwise.
 M=$1; shift
 "${LLAMA:-llama-server}" -m "$M" --host 127.0.0.1 --port 50100 -t 6 -c 4096 -np 1 --no-webui -ngl 0 > /tmp/yardstick.log 2>&1 & P=$!; trap "kill $P" EXIT
