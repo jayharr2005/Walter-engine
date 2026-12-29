@@ -1,5 +1,5 @@
 #!/bin/bash
-# build.sh   makes the program `walter`, with no proofs. Rattle's library is built once and kept.
+# build.sh   makes the program `walter`, without running the proofs (checks/prove.sh does). Rattle's library is built once and kept.
 # RATTLE_HOME is the `rattle` folder of Rattle's source, RATTLE the compiler, OUT where everything that is made goes.
 export LC_ALL=C; S=$(cd "$(dirname "$0")" && pwd); O=${OUT:-~/walter.rt}; mkdir -p $O/lib
 H=${RATTLE_HOME:-~/rattle/rattle}; R=${RATTLE:-$H/build/rattle}

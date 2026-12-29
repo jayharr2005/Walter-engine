@@ -4,7 +4,7 @@ A local AI inference engine, `walter.rt` for short: it runs a large language mod
 
 It runs one model so far: Muse Glimmer 1.5 30B, as a 4-bit (Q4_K) GGUF file, with Meta's helper model for guessing ahead. It doesn't download models.
 
-**This is an experiment.** It is built without Rattle's proofs, so Rattle's safety guarantees don't apply to it. It has been tried on one AMD integrated graphics chip.
+**This is an experiment.** It has been tried on one AMD integrated graphics chip. Rattle's proofs cover memory safety for about 94% of the code; the parts that talk to the graphics driver and map the model file are not proven. See [Proofs](#proofs).
 
 ## What you need to run it
 
@@ -34,7 +34,7 @@ Rattle looks a lot like Rust, so knowing some Rust helps. There is no ready-made
    cd ~/rattle/antt && rustup target add x86_64-unknown-linux-musl
    cd ~/rattle/rattle && ./bootstrap.sh
    ```
-3. Read [Rattle's guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md). [Bazelisk](https://bazel.build/install/bazelisk) is needed only for proofs and for Rattle's own tests, not for walter.rt.
+3. Read [Rattle's guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md). [Bazelisk](https://bazel.build/install/bazelisk) is needed only for Rattle's own tests, not for walter.rt.
 
 ## Build
 
@@ -89,6 +89,21 @@ In `checks/`:
 - `compare.sh`: the simple version on the processor against the graphics chip. The scores should agree to about two decimals.
 - `check-words.py`, `check-chat.py` and `yardstick.sh`: word splitting, the layout of a talk with tools, and next words against llama.cpp. These need `llama-server`.
 - `check-tables.py` and `make-test-model.py`: the file reader and one table's math.
+
+## Proofs
+
+```sh
+checks/prove.sh
+```
+
+This has Rattle prove that the engine can't misuse memory. It takes the same settings as `build.sh`. The first run takes about three minutes on 12 threads, 3 GB of memory and 2 GB of disk; later runs are quicker.
+
+- **Not proven:** 18 functions that use `unsafe`, in `graphics.rt` and `model.rt`, and the declarations of outside functions. The proof assumes that these behave. The script lists them.
+- **Not shown:** that answers are right, or that the program never stops with an error or runs forever. The checks above are for the answers.
+- It relies on what Rattle's library promises. The script checks those promises, but doesn't run the library's own proofs again.
+- At the end it plants a bug in a copy, to see that the proof refuses it.
+
+`build.sh` doesn't run the proofs, so run this after changing the code.
 
 ## Speed
 
